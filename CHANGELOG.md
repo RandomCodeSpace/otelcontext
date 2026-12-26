@@ -12,6 +12,32 @@ most recently published tag.
 
 ## [Unreleased]
 
+## [0.6.9] - 2026-12-27
+
+Includes every v0.6.8 change; v0.6.8 was tagged but never published. No schema change. Upgrade from v0.6.7 by replacing the binary; from older releases follow the v0.6.7 notes. Read the **Changed** items below first: they can affect purge scripts and dashboards.
+
+### Security
+
+- Build with Go 1.26.12 (`go.mod`, both Containerfile builders, and the bundled Prometheus image tag `3.15.0-go1.26.12-xnet0.64.0`). It fixes [GO-2026-6859](https://pkg.go.dev/vuln/GO-2026-6859), [GO-2026-7037](https://pkg.go.dev/vuln/GO-2026-7037), [GO-2026-7039](https://pkg.go.dev/vuln/GO-2026-7039), [GO-2026-7049](https://pkg.go.dev/vuln/GO-2026-7049), [GO-2026-7051](https://pkg.go.dev/vuln/GO-2026-7051) and [GO-2026-7052](https://pkg.go.dev/vuln/GO-2026-7052) in the standard library.
+- Update `klauspost/compress` to 1.20.3 ([GO-2026-6865](https://pkg.go.dev/vuln/GO-2026-6865)), OpenTelemetry Go to 1.48.0 ([GO-2026-6974](https://pkg.go.dev/vuln/GO-2026-6974), [GO-2026-6975](https://pkg.go.dev/vuln/GO-2026-6975)), gRPC to 1.85.0 and `golang.org/x/net` to 0.64.0. The bundled Prometheus image gets the same `compress` and `x/net` versions.
+
+### Changed
+
+- **`/api/admin/purge` deletes only the data of the request tenant.** Before, it deleted the old data of all tenants. To purge several tenants, call it once for each tenant. It now deletes in small batches, so ingestion can continue between them. Scheduled retention still covers all tenants.
+- **The `path` label of the HTTP metrics now has route patterns** instead of raw request paths, and unusual methods share one `method` value. Update dashboards and alerts that filter on raw paths.
+- HTTP request headers are limited to 64 KiB. The Go default before was 1 MiB.
+- The service map can be empty for a short time after a start, until GraphRAG or the database has data for the tenant.
+
+### Fixed
+
+- The WebSocket log hub and the WebSocket event hub no longer panic when a client disconnects, or the server stops, while a message is sent to that client (#327, #329).
+- OTLP traces, logs and metrics without a `resource` no longer stop the process. A panic in an export worker is now returned as an error and counted, and its exemplar bytes are released (#328).
+- A client can no longer create unlimited metric series with random HTTP paths, HTTP methods or MCP tool names (#330).
+- The admin purge no longer deletes data of other tenants or holds one long transaction, and it reports a database timeout as an error (#331).
+- The service map of a tenant without data no longer shows services of other tenants (#332).
+- Extreme histogram bucket indexes no longer overflow in aggregate mode. An exponential histogram point with observations in buckets outside the possible range is refused and counted in `partial_success`. Sketch sums and percentiles stay finite, and startup recovery can read a stored sketch that has an infinite sum (#333).
+- In aggregate mode, the live service map no longer shows counts that are too high when several requests in one commit update the same series. The stored totals were always correct (#334).
+
 ## [0.6.8] - 2026-10-21
 
 No schema change. Upgrade from v0.6.7 by replacing the binary; from older releases follow the v0.6.7 notes.
