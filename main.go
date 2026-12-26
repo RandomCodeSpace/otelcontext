@@ -467,7 +467,7 @@ func main() {
 		)
 	}
 
-	// 4g. Initialize GraphRAG (replaces simple graph for advanced queries)
+	// 4g. Initialize GraphRAG (service topology and advanced queries)
 	graphrag.SetPanicMetrics(metrics)
 	graphRAGCfg := graphrag.DefaultConfig()
 	graphRAGCfg.WorkerCount = cfg.GraphRAGWorkerCount
