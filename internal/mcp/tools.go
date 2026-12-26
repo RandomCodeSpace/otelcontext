@@ -138,7 +138,11 @@ func (s *Server) toolHandler(ctx context.Context, name string, args map[string]a
 		if res.IsError {
 			status = "error"
 		}
-		s.metrics.MCPToolInvocationsTotal.WithLabelValues(name, status).Inc()
+		label := name
+		if _, known := toolCoverage[name]; !known {
+			label = "unknown" // the client chooses the name: keep the label bounded
+		}
+		s.metrics.MCPToolInvocationsTotal.WithLabelValues(label, status).Inc()
 	}()
 	// Map dispatch: the name -> handler binding is the single source of truth
 	// for which tools the surface exposes. Adding a new tool means one entry
