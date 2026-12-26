@@ -1,9 +1,7 @@
 package api
 
 import (
-	"context"
 	"encoding/json"
-	"errors"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -63,7 +61,7 @@ func (s *Server) handlePurge(w http.ResponseWriter, r *http.Request) {
 
 	logsDeleted, err := s.repo.PurgeTenantLogsBatched(ctx, cutoff, adminPurgeBatchSize, adminPurgeBatchSleep)
 	if err != nil {
-		if isRequestCancelled(ctx, err) {
+		if ctx.Err() != nil { // the client is gone
 			slog.Debug("Admin purge cancelled during log purge", "tenant", tenant, "cutoff", cutoff, "logs_purged", logsDeleted, "error", err)
 			return
 		}
@@ -74,7 +72,7 @@ func (s *Server) handlePurge(w http.ResponseWriter, r *http.Request) {
 
 	tracesDeleted, err := s.repo.PurgeTenantTracesBatched(ctx, cutoff, adminPurgeBatchSize, adminPurgeBatchSleep)
 	if err != nil {
-		if isRequestCancelled(ctx, err) {
+		if ctx.Err() != nil { // the client is gone
 			slog.Debug("Admin purge cancelled during trace purge", "tenant", tenant, "cutoff", cutoff, "logs_purged", logsDeleted, "traces_purged", tracesDeleted, "error", err)
 			return
 		}
@@ -91,10 +89,6 @@ func (s *Server) handlePurge(w http.ResponseWriter, r *http.Request) {
 		"traces_purged": tracesDeleted,
 		"cutoff":        cutoff,
 	})
-}
-
-func isRequestCancelled(ctx context.Context, err error) bool {
-	return ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
 
 // handleVacuum handles POST /api/admin/vacuum
