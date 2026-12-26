@@ -213,6 +213,41 @@ func TestServiceMapServesSeparateEmbeddedPage(t *testing.T) {
 	}
 }
 
+func TestRegisterRoutesExactPatternsPreserveResponses(t *testing.T) {
+	mux := http.NewServeMux()
+	if err := RegisterRoutes(mux); err != nil {
+		t.Fatalf("RegisterRoutes: %v", err)
+	}
+
+	for _, tc := range []struct {
+		target      string
+		wantPattern string
+		wantStatus  int
+	}{
+		{"/", "/{$}", http.StatusOK},
+		{"/index.html", "/index.html", http.StatusOK},
+		{"/service-map", "/service-map", http.StatusOK},
+		{"/explorer", "/explorer", http.StatusOK},
+		{"/static/app.js", "/static/app.js", http.StatusOK},
+		{"/static/service-map.html", "/static/service-map.html", http.StatusOK},
+		{"/static/index.html", "/", http.StatusNotFound},
+		{"/static/missing.js", "/", http.StatusNotFound},
+		{"/service-map/", "/", http.StatusOK},
+		{"/client-route", "/", http.StatusOK},
+		{"/api/missing", "/", http.StatusNotFound},
+	} {
+		req := httptest.NewRequest(http.MethodGet, tc.target, nil)
+		_, gotPattern := mux.Handler(req)
+		if gotPattern != tc.wantPattern {
+			t.Errorf("%s: pattern = %q, want %q", tc.target, gotPattern, tc.wantPattern)
+		}
+		rec := request(t, mux, http.MethodGet, tc.target, nil)
+		if rec.Code != tc.wantStatus {
+			t.Errorf("%s: status = %d, want %d", tc.target, rec.Code, tc.wantStatus)
+		}
+	}
+}
+
 func TestCommittedUIHasNoFrontendBuildContract(t *testing.T) {
 	entries, err := fs.ReadDir(content, "static")
 	if err != nil {

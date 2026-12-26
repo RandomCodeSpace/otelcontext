@@ -1392,7 +1392,7 @@ func main() {
 			"allowed_origins", cfg.WSAllowedOrigins, "same_host_only", len(cfg.WSAllowedOrigins) == 0)
 	}
 
-	httpHandler = api.MetricsMiddleware(metrics, httpHandler)
+	httpHandler = api.MetricsMiddleware(metrics, mux, httpHandler)
 	if cfg.APIRateLimitRPS > 0 {
 		rl := api.NewRateLimiter(float64(cfg.APIRateLimitRPS))
 		if err := rl.SetTrustedProxies(cfg.APITrustedProxyCIDRs); err != nil {
@@ -1530,6 +1530,8 @@ func main() {
 		Addr:              ":" + cfg.HTTPPort,
 		Handler:           httpHandler,
 		ReadHeaderTimeout: 10 * time.Second,
+		// Cap request headers below Go's 1 MiB default to bound per-request memory.
+		MaxHeaderBytes: 64 << 10,
 	}
 
 	httpServeDone := make(chan struct{})
