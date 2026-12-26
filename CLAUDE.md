@@ -3,7 +3,7 @@
 ## Project Overview
 
 OtelContext is a self-hosted OTLP observability platform. Single Go binary with an embedded browser-native frontend.
-- **Backend:** Go 1.25, native `net/http` (no frameworks), GORM ORM, gRPC + HTTP for OTLP ingestion
+- **Backend:** Go (version in `go.mod`), native `net/http` (no frameworks), GORM ORM, gRPC + HTTP for OTLP ingestion
 - **Frontend:** committed semantic HTML, token CSS, and native browser JavaScript under `internal/ui/static/`. Three pages share one design system (`tokens.css`: Carbon palette, self-hosted Geist fonts, Lucide sprite `icons.svg`; helpers in `shell.js`): **Overview** at `/` (`index.html`, `overview.*`), the layered **Service map** at `/service-map` (services → instances → hosts lanes with instance call edges, `service-map.*`), and the GraphRAG **Explorer** at `/explorer` (`explorer.html`, `app.*`). Go embeds these source assets directly; there is no Node.js toolchain or generated bundle.
 - **Ports:** gRPC `:4317` (OTLP), HTTP `:8080` (API + HTTP OTLP + WebSocket + UI)
 
@@ -29,7 +29,7 @@ HTTP :8080/v1/* (OTLP HTTP)─┘       │                    │
                                      │
 HTTP :8080 ◄── REST API ◄───────────┘
            ◄── WebSocket (real-time)
-           ◄── MCP Server (AI agents, 7-tool triage surface)
+           ◄── MCP Server (AI agents, triage + PromQL tools)
            ◄── Prometheus /metrics
 ```
 
@@ -293,7 +293,7 @@ Observability: `otelcontext_aggregate_gc_runs_total{result}`,
 | GraphRAG (in-memory) | `internal/graphrag/` | Layered graph: 4 typed stores, error chains, root cause analysis, anomaly detection |
 | Time Series (in-memory) | `internal/tsdb/` | Ring buffer, sliding windows, pre-computed percentiles. **Not constructed in `AGGREGATE_MODE=aggregate`** — the aggregate engine owns metric storage and reads there (#194 finding 10). |
 | Graph (in-memory, legacy) | `internal/graph/` | Simple service topology — **being replaced by GraphRAG** |
-| Relational (persistent) | `internal/storage/` | GORM-based, multi-DB, single source of truth. Driven by `RetentionScheduler` (hourly batched purge + daily VACUUM/ANALYZE). `logs.body` is plain TEXT. **Log search**: SQLite FTS5 (`logs_fts`, porter+unicode61, ordered by `bm25()`, AFTER INSERT/DELETE/UPDATE triggers) is the default path — `LOG_FTS_ENABLED` defaults to `true` when `DB_DRIVER=sqlite` and `false` otherwise. Operators who want the ~30% disk savings can set `LOG_FTS_ENABLED=false` and reclaim the FTS table + indexes via `POST /api/admin/drop_fts`. Postgres uses `pg_trgm` GIN on `logs.body` and `logs.service_name`. `AttributesJSON` and `AIInsight` remain `CompressedText`. The `search_logs` MCP tool and the API `/api/logs?q=…` filter are clamped to the **last 24 hours** to bound the LIKE-fallback worst case. The `vectordb` package (TF-IDF semantic search) was removed on 2026-05-24 alongside the `find_similar_logs` MCP tool — `data/vectordb.snapshot` is left on disk for operators to delete by hand. |
+| Relational (persistent) | `internal/storage/` | GORM-based, multi-DB, single source of truth. Driven by `RetentionScheduler` (hourly batched purge + daily VACUUM/ANALYZE). `logs.body` is plain TEXT. **Log search**: SQLite FTS5 (`logs_fts`, porter+unicode61, ordered by `bm25()`, AFTER INSERT/DELETE/UPDATE triggers) is the default path — `LOG_FTS_ENABLED` defaults to `true`; only SQLite uses it. Operators who want the ~30% disk savings can set `LOG_FTS_ENABLED=false` and reclaim the FTS table + indexes via `POST /api/admin/drop_fts`. Postgres uses `pg_trgm` GIN on `logs.body` and `logs.service_name`. `AttributesJSON` and `AIInsight` remain `CompressedText`. A keyword search on `GET /api/logs` is clamped to a 24-hour window to bound the LIKE-fallback worst case. The `search_logs` MCP tool defaults to the last 24 hours and is bounded by the raw retention. The `vectordb` package (TF-IDF semantic search) was removed on 2026-05-24 alongside the `find_similar_logs` MCP tool — `data/vectordb.snapshot` is left on disk for operators to delete by hand. |
 
 ## GraphRAG Architecture
 
@@ -355,23 +355,27 @@ engine's topology snapshot instead.
 
 **Pre-sample topology observer** (`internal/graphrag/topology_observer.go`): `TraceServer.Export()` also calls `GraphRAG.ObserveSpanTopology()` for **every** received span *before* the sampler's keep/drop decision, so cross-service CALLS edges are recorded independent of `SAMPLING_RATE`. Without it, an edge formed only when both the caller and callee spans survived sampling (~`rate²` joint probability), so at low sampling the service map showed nodes but almost no edges/flow. The observer is existence-only (`ServiceStore.EnsureService`/`EnsureCallEdge` create with zeroed aggregates, no-op if present) so the sampled path stays the **sole** source of CallCount/latency/error-rate; it's bounded by a per-tenant spanID→service LRU (cap 100k) + per-pair dedup (memory ≈ #service-pairs) and never touches TraceStore/eventCh, so the SQLite OOM-survival bounds are unaffected.
 
-## MCP Server — 7-Tool Triage Surface
+## MCP Server — Triage and PromQL Tools
 
-The MCP server (`internal/mcp/`) exposes a focused 7-tool triage surface via
-HTTP Streamable MCP (JSON-RPC 2.0 POST + SSE GET). The surface was reduced
-from 21 → 7 on 2026-05-24 so the platform survives 120 services on SQLite —
-see `docs/superpowers/specs/2026-05-24-mcp-7tool-sqlite-survival-design.md`
+The MCP server (`internal/mcp/`) exposes a focused surface of ten tools via
+HTTP Streamable MCP (JSON-RPC 2.0 POST + SSE GET); `toolDefs` in
+`internal/mcp/tools.go` is the canonical list. The surface was reduced from
+21 → 7 on 2026-05-24 so the platform survives 120 services on SQLite; two
+PromQL tools and `get_log_summary` came later. See `docs/superpowers/specs/2026-05-24-mcp-7tool-sqlite-survival-design.md`
 for the full rationale.
 
 | Tool | Input | Source |
 |------|-------|--------|
 | `get_anomaly_timeline` | `{since?, service?}` | In-memory (instant) — triage entry point |
-| `get_service_map` | `{depth?, service?, group_by?}` | In-memory (instant) — topology + health overlay; `group_by: "host"` wraps the array as `{services, hosts}` |
-| `get_service_health` | `{service_name}` | In-memory (instant) — per-service drill-down |
+| `get_service_map` | `{depth?, service?, start?, end?, group_by?}` | In-memory (instant), or stored history with `start`/`end` — topology + health overlay; `group_by: "host"` wraps the array as `{services, hosts}` |
+| `get_service_health` | `{service_name, start?, end?}` | In-memory (instant), or stored history with `start`/`end` — per-service drill-down |
 | `root_cause_analysis` | `{service, time_range?}` | In-memory (instant) — ranked probable causes |
 | `impact_analysis` | `{service, depth?}` | In-memory (instant) — blast radius |
 | `trace_graph` | `{trace_id}` | In-memory + DB fallback — trace tree visualisation |
-| `search_logs` | `{query?, severity?, service?, trace_id?, start?, end?, limit?, page?}` | DB (FTS5 default on SQLite, LIKE fallback, 24h-clamped) |
+| `search_logs` | `{query?, severity?, service?, trace_id?, start?, end?, limit?, page?}` | DB (FTS5 default on SQLite, LIKE fallback); last 24h by default, bounded by the raw retention |
+| `promql_query` | `{query, time?, timeout?, limit?}` | PromQL backend (`PROMETHEUS_URL` or `PROMQL_LOCAL_ENABLED`) |
+| `promql_query_range` | `{query, start, end, step, timeout?, limit?}` | PromQL backend, at most seven days |
+| `get_log_summary` | `{service?, start?, end?}` | Aggregate store — log counts, including logs with no stored body |
 
 Cut tools (clients now receive an `unknown tool` RPC error): `get_system_graph`,
 `tail_logs`, `get_trace`, `search_traces`, `get_metrics`, `get_dashboard_stats`,
@@ -379,7 +383,8 @@ Cut tools (clients now receive an `unknown tool` RPC error): `get_system_graph`,
 `get_error_chains`, `get_investigations`, `get_investigation`, `get_graph_snapshot`.
 
 Cacheable surface (5s TTL via `MCP_CACHE_TTL_MS`): `get_anomaly_timeline`,
-`get_service_map`, `get_service_health`, `root_cause_analysis`, `impact_analysis`.
+`get_service_map`, `get_service_health`, `root_cause_analysis`, `impact_analysis`. A call with an explicit range is not
+cached.
 
 Tenant scope: the MCP endpoint sits behind the HTTP auth gate, so a bound
 principal (tenant key or trusted external identity) pins every `tools/call`
@@ -429,11 +434,14 @@ Proper LIFO ordering to prevent data loss:
 
 ```
 internal/
+  aggregate/    # Aggregate engine: sketches, group-commit writer, SQLite store, recovery
   ai/           # AI service integration
   api/          # HTTP handlers, middleware, rate limiting, graph_handler
+  authn/        # Operator key, tenant keys, trusted external identity
+  backup/       # Backup and restore commands
   cache/        # TTL cache with synchronized Stop()
   compress/     # Zstd compression utilities
-  config/       # Environment configuration (40+ fields)
+  config/       # Environment configuration fields, defaults, validation
   graph/        # LEGACY in-memory service graph — use graphrag/ for new work
   graphrag/     # GraphRAG: layered graph, error chains, anomaly detection, investigations
     schema.go       # 7 node types, 9 edge types, query result types
@@ -448,11 +456,14 @@ internal/
     otlp.go         # gRPC TraceServer, LogsServer, MetricsServer
     otlp_http.go    # HTTP OTLP handler (protobuf + JSON, gzip, 4MB limit)
     sampler.go      # Per-service token bucket sampler
-  mcp/          # MCP server (7-tool triage surface, JSON-RPC 2.0 + SSE)
+  mcp/          # MCP server (triage + PromQL tools, JSON-RPC 2.0 + SSE)
+  migrate/      # Versioned schema migrations (SQLite, PostgreSQL 16)
+  prometheus/   # PromQL backends: external Prometheus or local
   queue/        # Dead Letter Queue (typed envelopes, bounded disk, exp backoff)
   realtime/     # WebSocket hub + event streaming
   storage/      # GORM repository, models, migrations, Close() method, SQLite PRAGMA stanza
-  telemetry/    # Prometheus metrics + health (19 metrics)
+  telemetry/    # Prometheus metrics + health
+  topology/     # Mode-selected topology provider, hosts, instance graph
   tsdb/         # Time series aggregator + ring buffer (lock-free Windows()) — legacy/shadow only
   ui/           # Embedded browser UI server, assets, and Go contract tests
 test/           # Microservice simulation (7 services)
@@ -478,7 +489,6 @@ Key settings in `internal/config/config.go`:
 - `WS_ALLOWED_ORIGINS` (`""` = same-host only) — comma-separated origins (`https://app.example.com`) or bare hosts, enforced on `/ws*` whenever authentication is enabled or `APP_ENV=production`
 - `WS_MAX_CLIENTS` (0 = unlimited) — admission cap on BOTH WebSocket hubs; past the cap the handshake gets 503 before the upgrade
 - `GRPC_REFLECTION` — defaults to true outside production, false in production; set explicitly to override
-- `OTELCONTEXT_ALLOW_INSECURE_GRPC` (false) — waives the production TLS+auth requirement on the OTLP gRPC listener
 - `OTEL_EXPORTER_OTLP_ENDPOINT` — enables self-instrumentation (empty = off)
 - `DEFAULT_TENANT` (`default`) — assigned to rows ingested without explicit tenant
 - `HOT_RETENTION_DAYS` (7) — drives `RetentionScheduler`; range 1..36500
@@ -490,7 +500,7 @@ Key settings in `internal/config/config.go`:
 - `METRIC_MAX_CARDINALITY` (10000), `METRIC_MAX_CARDINALITY_PER_TENANT` (0 = unlimited), `API_RATE_LIMIT_RPS` (100). The per-tenant cap is checked first; when set, a noisy tenant cannot exhaust the global pool. Overflow is labeled by tenant via `otelcontext_tsdb_cardinality_overflow_by_tenant_total{tenant_id}` (`__global__` sentinel when the global cap was the trigger). **Both caps are TSDB-only and inert in `AGGREGATE_MODE=aggregate`**, where the collectors are unregistered and the aggregate engine's own caps apply.
 - `MCP_ENABLED` (true), `MCP_PATH` (/mcp)
 - `MCP_MAX_CONCURRENT` (32), `MCP_CALL_TIMEOUT_MS` (30000), `MCP_CACHE_TTL_MS` (5000) — MCP HTTP streamable robustness. Counting semaphore gates concurrent `tools/call` (JSON-RPC `-32000` past the cap), per-call deadlines abort runaway handlers (JSON-RPC `-32001`), and a 5s TTL cache memoizes the cheap in-memory GraphRAG tools (`get_service_map`, `impact_analysis`, `root_cause_analysis`, `get_anomaly_timeline`, `get_service_health`). SSE GET sends a `: keep-alive\n\n` comment every 25s to keep the stream alive across reverse-proxy idle timeouts. Set any to 0 to disable.
-- `LOG_FTS_ENABLED` — when truthy (`true`/`yes`/`on`/`1`), provisions the SQLite FTS5 `logs_fts` virtual table + sync triggers at startup; when false, log-search uses a 24h-clamped LIKE fallback. **Defaults to `true` when `DB_DRIVER=sqlite`** (BM25 is dramatically faster than LIKE on the kept `search_logs` MCP tool) and `false` otherwise. Toggle off and reclaim the ~30% disk overhead via `POST /api/admin/drop_fts` (refused while the flag is on). The vectordb-backed semantic-search path was removed on 2026-05-24.
+- `LOG_FTS_ENABLED` — when truthy (`true`/`yes`/`on`/`1`), provisions the SQLite FTS5 `logs_fts` virtual table + sync triggers at startup; when false, log search uses LIKE. **Defaults to `true`** (BM25 is dramatically faster than LIKE on the `search_logs` MCP tool); an explicit empty or invalid value means `false`. Other databases ignore it. Toggle off and reclaim the ~30% disk overhead via `POST /api/admin/drop_fts` (refused while the flag is on). The vectordb-backed semantic-search path was removed on 2026-05-24.
 - `DLQ_MAX_FILES` (1000), `DLQ_MAX_DISK_MB` (500), `DLQ_MAX_RETRIES` (10)
 - `GRAPHRAG_WORKER_COUNT` (16), `GRAPHRAG_EVENT_QUEUE_SIZE` (100000; **10000 on SQLite**) — sized for 100–200 services; raise further if `otelcontext_graphrag_events_dropped_total` climbs
 - `GRAPHRAG_TRACE_TTL` (`1h`; **`30m` on SQLite**), `GRAPHRAG_MAX_SPANS_PER_TENANT` (500000), `GRAPHRAG_TENANT_IDLE_TTL` (`24h`) — in-memory GraphRAG memory bounds. Spans past the per-tenant cap are skipped from the graph only (DB unaffected; metered as `otelcontext_graphrag_events_dropped_total{signal="span_capacity"}`); tenant store slices idle past the TTL are evicted (default tenant immune, self-healing via the 60s rebuild). SignalStore is bounded per-tenant by a 24h TTL + a cap: metrics 2000/tenant, log clusters 10000/tenant (constants; the log-cluster cap was added because clusters key on service×Drain-template-ID and would otherwise grow unbounded as template IDs churn).
@@ -500,7 +510,8 @@ Key settings in `internal/config/config.go`:
 - `GRPC_MAX_RECV_MB` (16), `GRPC_MAX_CONCURRENT_STREAMS` (1000) — OTLP gRPC server caps, validated to 1..256 and 1..1_000_000
 - `RETENTION_BATCH_SIZE` (50000), `RETENTION_BATCH_SLEEP_MS` (1) — purge pacing; raise the sleep on busy production DBs
 - `DB_POSTGRES_PARTITIONING` (`""`), `DB_PARTITION_LOOKAHEAD_DAYS` (3) — opt-in Postgres declarative range partitioning of the `logs` table by day. When `daily`, `logs` is provisioned as a partitioned parent (greenfield only — refuses to start if `logs` already exists unpartitioned), the `PartitionScheduler` maintains lookahead partitions and drops expired ones via `DROP TABLE`, and `RetentionScheduler` skips the row-level DELETE for `logs`. Watch `otelcontext_partitions_dropped_total` and `otelcontext_partitions_active`.
-- `APP_ENV` (`"development"`), `OTELCONTEXT_ALLOW_SQLITE_PROD` (false) — SQLite is refused when `APP_ENV=production` unless the allow flag is set
+- `APP_ENV` (`"development"`) — `production` turns gRPC reflection off by default and enforces the WebSocket origin policy. It requires neither TLS, nor authentication, nor a specific database
+- `OTELCONTEXT_ALLOW_SQLITE_PROD`, `OTELCONTEXT_ALLOW_INSECURE_GRPC`, `TSDB_RING_BUFFER_DURATION` — deprecated; accepted for old environment files, no effect
 
 ### SQLite per-driver defaults (auto-flipped when DB_DRIVER=sqlite)
 
@@ -509,7 +520,7 @@ So a 100+ service deployment on SQLite survives without OOM, `config.Load()` ove
 | Env var | SQLite default | Postgres default | Rationale |
 |---|---|---|---|
 | `DB_MAX_OPEN_CONNS` | 1 | 50 | SQLite is single-writer; extra conns are wasted slots. |
-| `DB_MAX_IDLE_CONNS` | 1 | 10 | Match open conns. |
+| `DB_MAX_IDLE_CONNS` | 1 | 25 | Match open conns. |
 | `INGEST_PIPELINE_WORKERS` | 2 | 8 | Workers all serialise through the SQLite writer lock; 2 is enough to keep the queue non-empty. |
 | `INGEST_PIPELINE_QUEUE_SIZE` | 10000 | 50000 | Lower heap watermark; backpressure kicks in earlier so OTLP clients back off. |
 | `INGEST_PIPELINE_MAX_BYTES` | 128 MB | 512 MB | Item count alone cannot bound queue memory; one batch may carry MBs of spans/logs. |
@@ -518,7 +529,6 @@ So a 100+ service deployment on SQLite survives without OOM, `config.Load()` ove
 | `METRIC_MAX_CARDINALITY` | 3000 | 10000 | Bound the in-memory TSDB series map (no effect in aggregate mode). |
 | `SAMPLING_RATE` | 0.05 | 1.0 | Errors and slow spans are always kept by `SAMPLING_ALWAYS_ON_ERRORS`. |
 | `GRPC_MAX_CONCURRENT_STREAMS` | 240 | 1000 | ~2 streams per service at 120 services with headroom. |
-| `LOG_FTS_ENABLED` | `true` | n/a | FTS5 BM25 is dramatically faster than LIKE on the kept `search_logs` path. |
 
 Also at SQLite startup, `internal/storage/factory.go` applies a fail-closed PRAGMA stanza: `journal_mode=WAL`, `synchronous=NORMAL`, `temp_store=MEMORY`, `wal_autocheckpoint=10000`, `journal_size_limit=67108864` (64 MB WAL cap), `busy_timeout=5000`, plus a **fixed 64 MB** page cache (`cache_size=-65536`) and `mmap_size=0`; `SQLITE_CACHE_SIZE_KB` and `SQLITE_MMAP_SIZE_BYTES` override both. They are sized to the #283 memory objective by the #292 read proof, not to the host: the pure-Go driver's page cache is **not** Go-heap memory (modernc's libc allocates it outside the heap, invisible to `GOMEMLIMIT`) and its allocator holds about **twice** the configured cache as anonymous RSS (277 MiB at the former 256 MB ceiling, 249 MiB at 128 MB, 125 MiB at 64 MB — page cache plus the sorter/temp space the wide-range reads use); an mmap window keeps every page a scan touches resident, bounded only by the window (formerly up to 1 GB), so it cannot sit inside a fixed RSS objective. The `membudget`-scaled sizing that preceded this (budget/32 and budget/8, clamped) is gone. `PRAGMA auto_vacuum=INCREMENTAL` is attempted best-effort **before** the WAL switch (the WAL header freezes the stored mode; only affects newly created DB files). Any pragma failure in the fail-closed stanza aborts startup with a wrapped error — these are not optional. See `docs/superpowers/specs/2026-05-24-mcp-7tool-sqlite-survival-design.md` for per-default reasoning.
 
@@ -526,7 +536,7 @@ Also at SQLite startup, `internal/storage/factory.go` applies a fail-closed PRAG
 
 Two credential classes, one authenticator (`internal/authn/`), three transports.
 
-**Operator key (`API_KEY`).** Gates `/api/*`, OTLP HTTP (`/v1/*`), the MCP endpoint, `/ws*`, and OTLP gRPC via `Authorization: Bearer <API_KEY>`. It authenticates and nothing more: tenant selection keeps its historical precedence (`X-Tenant-ID` / `x-tenant-id` → trusted `tenant.id` resource attribute → `DEFAULT_TENANT`), so a single-tenant install behaves exactly as before. When empty the middleware is a pass-through (dev only). Always-unprotected paths: `/live`, `/ready`, `/health*`, `/metrics*`, and the UI bundle.
+**Operator key (`API_KEY`).** Gates `/api/*`, OTLP HTTP (`/v1/*`), the MCP endpoint, `/ws*`, and OTLP gRPC via `Authorization: Bearer <API_KEY>`. It authenticates and nothing more: tenant selection keeps its historical precedence (`X-Tenant-ID` / `x-tenant-id` → trusted `tenant.id` resource attribute → `DEFAULT_TENANT`), so a single-tenant install behaves exactly as before. When no credential source is configured, the middleware is a pass-through. Always-unprotected paths: `/live`, `/ready`, `/health*`, `/metrics*`, and the UI bundle.
 
 **Tenant keys (`API_TENANT_KEYS_FILE`).** JSON or YAML chosen by extension, mapping bearer key → tenant ID, several keys per tenant (rotation, per-agent keys):
 
@@ -542,7 +552,7 @@ A tenant key **binds** the request or connection. Client-asserted tenancy — `X
 
 **OTLP gRPC.** Unary and stream interceptors (`internal/ingest/grpc_auth.go`) read `authorization` metadata against the same key store. Refusals are `codes.Unauthenticated` with a non-specific message (a prober learns nothing) and are counted on `OtelContext_grpc_auth_failures_total{reason}`. Reflection is disabled when `APP_ENV=production` unless `GRPC_REFLECTION=true`.
 
-**Production fail-closed startup.** With `APP_ENV=production`, startup refuses unless the OTLP gRPC listener has **both** transport protection (`TLS_CERT_FILE`/`TLS_KEY_FILE` or `TLS_AUTO_SELFSIGNED=true`) and authentication (`API_KEY` or `API_TENANT_KEYS_FILE`). Two waivers, each named in the refusal: `AUTH_TRUST_EXTERNAL=true` (the proxy terminates TLS and authenticates) or `OTELCONTEXT_ALLOW_INSECURE_GRPC=true` (explicit acknowledgement that telemetry crosses the network unprotected).
+**Production startup.** Authentication and TLS are optional in every environment, `APP_ENV=production` included. The server starts without them, and with SQLite. Do not make them mandatory: a new requirement stops the telemetry of active users. Configured credentials and certificates are still validated at startup, and an invalid one refuses to start.
 
 **`AUTH_TRUST_EXTERNAL` — mandatory proxy contract.** The flag trusts a tenant identity injected by a front proxy in `AUTH_EXTERNAL_TENANT_HEADER` (default `X-OtelContext-Tenant`; the gRPC metadata key is its lower-cased form). It is never blind trust of `X-Tenant-ID`, which stays client-controlled and untrusted. All of the following are mandatory deployment conditions:
 
@@ -718,28 +728,28 @@ Thresholds (`0` disables that probe):
 
 ## Security & Supply Chain
 
-OtelContext targets the OpenSSF Best Practices `passing` badge (project [12646](https://www.bestpractices.dev/en/projects/12646)) and ships a five-job OSS-CLI security stack, supplemented by **SonarCloud SAST as a required gate** (board reversal 2026-04-28). No CodeQL, no NVD-direct tooling. Cost: $0 for the OSS-CLI tier; SonarCloud is free for public repos.
+OtelContext targets the OpenSSF Best Practices `passing` badge (project [12646](https://www.bestpractices.dev/en/projects/12646)) and ships a five-job OSS-CLI security stack, supplemented by **SonarCloud and CodeQL as required gates**. No NVD-direct tooling. Cost: $0 for the OSS-CLI tier; SonarCloud is free for public repos.
 
 ### OSS-CLI security stack (`.github/workflows/security.yml`)
 
 | Concern | Tool | Gate |
 |---|---|---|
-| SCA (Go modules) | OSV-Scanner against `go.mod` (OSV.dev / GHSA / ecosystem feeds; **not NVD**) | Block merge on High/Critical |
-| SCA (filesystem + OS) + container scan | Trivy filesystem scan; Dependabot surfaces advisories on the Security tab | Block merge on `severity: HIGH,CRITICAL`, `exit-code: 1`, `ignore-unfixed: true` |
-| SAST | Semgrep (`p/security-audit` + `p/owasp-top-ten` + `p/golang`) | Block merge on `--severity ERROR` |
-| Secret scan | Gitleaks (full git history) | Block merge on any finding |
-| SBOM | `anchore/sbom-action` (SPDX + CycloneDX) | Surface as 90-day artifact; do **not** gate merge |
-| Lint (Go) | `golangci-lint` (existing `.golangci.yml`) | Wired into `ci.yml`, not security.yml |
+| SCA (Go modules) | OSV-Scanner against `go.mod` (OSV.dev / GHSA / ecosystem feeds; **not NVD**) | Fail on any finding; release, weekly and manual runs |
+| SCA (filesystem + OS) + container scan | Trivy filesystem scan; Dependabot surfaces advisories on the Security tab | Fail on `severity: HIGH,CRITICAL`, `ignore-unfixed: true`; release, weekly and manual runs |
+| SAST | Semgrep (`p/security-audit` + `p/owasp-top-ten` + `p/golang`) | Fail on `--severity ERROR`; release, weekly and manual runs |
+| Secret scan | Gitleaks (full git history) | **Every pull request**; block merge on any finding |
+| SBOM | `anchore/sbom-action` (SPDX + CycloneDX) | 90-day artifact; release, weekly and manual runs |
+| Lint (Go) | `golangci-lint` (existing `.golangci.yml`) | Run it locally; no workflow runs it |
 
-All actions are SHA-pinned per Scorecard `Pinned-Dependencies`. Top-level `permissions: read-all`; jobs scope up only when needed (gitleaks needs full history; sbom uploads).
+All actions are SHA-pinned per Scorecard `Pinned-Dependencies`. Top-level `permissions: contents: read`; jobs scope up only when needed (gitleaks needs full history; sbom uploads).
 
-**Required external gate:** SonarCloud Code Analysis. Runs as the SonarCloud GitHub App (no in-repo workflow); listed in `main` branch protection's `required_status_checks` since 2026-04-28. Reinstated by board reversal — earlier docs that said "do not re-introduce" are superseded.
+**Required checks on `main`:** `build · vet · test`, `Gitleaks (secret scan)`, `SonarCloud Code Analysis` and `CodeQL`. SonarCloud and CodeQL run through their GitHub integrations (no in-repo workflow). Race tests, database proofs and the full scanner set run at release; do not add heavy jobs to pull requests.
 
-**Not used (do not re-introduce without an explicit board reversal):** CodeQL (GHAS-paid for non-public repos), OWASP Dependency-Check (or any NVD-direct tool — NVD has analysis-backlog and rate-limit reliability problems).
+**Not used (do not re-introduce without an explicit board reversal):** OWASP Dependency-Check (or any NVD-direct tool — NVD has analysis-backlog and rate-limit reliability problems).
 
 ### OpenSSF Scorecard (`.github/workflows/scorecard.yml`)
 
-- **Schedule:** push to `main` + Mondays 06:00 UTC + manual `workflow_dispatch`.
+- **Schedule:** Mondays 06:00 UTC + manual `workflow_dispatch`.
 - **Output:** SARIF → Security tab; results published to public Scorecard dashboard.
 - **Hardening:** `step-security/harden-runner` (egress: audit), `actions/checkout` with `persist-credentials: false`.
 - **Baseline:** to be measured after first push to `main`. Track via the Scorecard dashboard linked from the README badge.
@@ -785,8 +795,8 @@ make gate-run     # ~4-5 h manual protocol; exit 0 only if every assertion passe
 - **Confinement.** cgroup-v2 transient scope (`CPUQuota=200%`, `MemoryMax=4G`), verified by reading `cpu.max`/`memory.max` back. Falls back to `taskset -c 0,1` + `GOMAXPROCS=2`, marked `taskset-fallback`, which validates dedicated-core behaviour and not quota throttling.
 - **At-least-once, not exactly-once.** Crash-affected windows are asserted as a range: `confirmed-ACKed <= post-restart total <= all attempted`. Windows the crash never touched carry `attempted == acked`, so the same rule is an exact equality there.
 - **The main tier is projected, not measured.** Physical bytes per completed 5-minute window fitted over the steady portion, times the 576-window two-day horizon, gated on the conservative upper estimate. Amplification (physical/charged) is reported and **never** multiplied back into an already-physical slope.
-- `search_logs` is 24h-clamped and is deliberately **not** a seven-day completeness target. The five aggregate-backed MCP tools that are: `get_anomaly_timeline`, `get_service_map`, `get_service_health`, `root_cause_analysis`, `impact_analysis` — named explicitly in `test/gate/gate.config.json`.
-- **Coverage is asserted per surface.** `/api/metrics/traffic` and `/api/metrics/dashboard` must declare `full`; `/api/metrics/service-map` must declare `sampled`, because its nodes are aggregate-derived while its edges come from the exemplar-backed topology and the handler says so on purpose.
+- `search_logs` reads raw rows, which the raw retention bounds, and is deliberately **not** a seven-day completeness target. The five aggregate-backed MCP tools that are: `get_anomaly_timeline`, `get_service_map`, `get_service_health`, `root_cause_analysis`, `impact_analysis` — named explicitly in `test/gate/gate.config.json`.
+- **Coverage is asserted per surface.** `/api/metrics/traffic`, `/api/metrics/dashboard` and `/api/metrics/service-map` must declare `full`: the engine supplies all three, the service-map edges included.
 - **The ACK ledger is keyed on data time.** `internal/aggregate` windows a span by its START time, which the load generator backdates, so a ledger keyed on Export time would misattribute a second of spans at every boundary.
 
 Metric gaps the gate documents on every run (closing them means touching `internal/`, which the gate tooling does not): `RecoveryStats.SkippedSeries` and `SeededBaselines` have no Prometheus gauge and are parsed from the server's slog line; `/api/metrics/*` carries no `truncated` field because the engine pages reads to completion; a drop counter vector that never fires emits nothing at all, so an empty `late_points_total` is indistinguishable from a deleted one without a witness metric; `test/aggprefill` emits no per-window observation totals; nothing reports logical charged bytes for the main tier. The process-RSS gap closed with #292: `otelcontext_process_resident_memory_bytes` (Linux, `/proc/self/statm`) and `otelcontext_go_heap_inuse_bytes` are sampled on scrape, and the read proof (`docs/gates/read/`) asserts the #283 RSS objectives per shape.
