@@ -26,6 +26,17 @@ func RegisterRoutes(mux *http.ServeMux) error {
 	if err != nil {
 		return err
 	}
+	// Register exact patterns for served UI pages and assets so mux pattern
+	// labels stay specific while unknown paths fall through to "/".
+	for _, route := range []string{"/{$}", "/index.html", "/service-map", "/explorer"} {
+		mux.Handle(route, handler)
+	}
+	for name := range handler.assets {
+		if name == "index.html" {
+			continue
+		}
+		mux.Handle("/static/"+name, handler)
+	}
 	mux.Handle("/", handler)
 	return nil
 }

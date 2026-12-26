@@ -272,14 +272,35 @@ func validateScalars(c HistogramCommon) error {
 // a corrupt or hostile payload and is refused before it is walked.
 const maxExpBuckets = 1 << 16
 
-// validateExpBuckets rejects an index range that cannot exist.
-func validateExpBuckets(side string, b ExpBuckets) error {
+// expBucketIndexRange returns the inclusive [min, max] bucket index range a
+// finite positive float64 can produce at scale.
+func expBucketIndexRange(scale int32) (minIdx, maxIdx int64) {
+	if scale >= 0 {
+		return (int64(-1074) << scale) - 1, (int64(1024) << scale) - 1
+	}
+	shift := -scale
+	return int64(-1075) >> shift, int64(1023) >> shift
+}
+
+// validateExpBuckets rejects oversized bucket arrays and any populated bucket
+// whose index no finite float64 can have at scale. Empty buckets outside the
+// span are ignored.
+func validateExpBuckets(side string, scale int32, b ExpBuckets) error {
 	if len(b.Counts) > maxExpBuckets {
 		return fmt.Errorf("%w: %s buckets %d above cap %d",
 			ErrHistogramMalformed, side, len(b.Counts), maxExpBuckets)
 	}
-	if int64(b.Offset)+int64(len(b.Counts)) > math.MaxInt32 {
-		return fmt.Errorf("%w: %s bucket index overflows int32", ErrHistogramMalformed, side)
+	minIdx, maxIdx := expBucketIndexRange(scale)
+	offset := int64(b.Offset)
+	for i, c := range b.Counts {
+		if c == 0 {
+			continue
+		}
+		idx := offset + int64(i)
+		if idx < minIdx || idx > maxIdx {
+			return fmt.Errorf("%w: %s bucket index %d outside [%d,%d] for scale %d",
+				ErrHistogramMalformed, side, idx, minIdx, maxIdx, scale)
+		}
 	}
 	return nil
 }
@@ -312,10 +333,10 @@ func FoldExponentialHistogram(in ExponentialHistogramInput) (HistogramFold, erro
 		return HistogramFold{}, fmt.Errorf("%w: scale %d outside [%d,%d]",
 			ErrHistogramMalformed, in.Scale, ExpHistogramMinScale, ExpHistogramMaxScale)
 	}
-	if err := validateExpBuckets("positive", in.Positive); err != nil {
+	if err := validateExpBuckets("positive", in.Scale, in.Positive); err != nil {
 		return HistogramFold{}, err
 	}
-	if err := validateExpBuckets("negative", in.Negative); err != nil {
+	if err := validateExpBuckets("negative", in.Scale, in.Negative); err != nil {
 		return HistogramFold{}, err
 	}
 	posTotal, ok := in.Positive.total()
@@ -468,6 +489,10 @@ func bucketMidpoint(lower, upper float64) (mid, relErr float64) {
 		return upper / 2, 1
 	}
 	mid = math.Sqrt(lower * upper)
+	if mid == 0 || math.IsInf(mid, 0) {
+		// The product is outside the float64 range, but the midpoint is not.
+		mid = math.Sqrt(lower) * math.Sqrt(upper)
+	}
 	// Placing an observation at the geometric midpoint of a bucket whose
 	// boundary ratio is gamma is wrong by at most sqrt(gamma)-1 either way.
 	return mid, math.Sqrt(upper/lower) - 1

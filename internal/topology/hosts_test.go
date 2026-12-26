@@ -88,7 +88,7 @@ func TestLegacyProviderStampsHostsAndDropsHostEntityEdges(t *testing.T) {
 		Nodes: []storage.ServiceMapNode{{Name: "gateway", TotalTraces: 4}, {Name: HostPrefix + "node-c"}, {Name: "checkout"}},
 		Edges: []storage.ServiceMapEdge{{Source: "gateway", Target: "checkout", CallCount: 3}, {Source: "gateway", Target: HostPrefix + "node-c", CallCount: 1}},
 	}}
-	provider, err := NewLegacyProvider(repo, nil, nil)
+	provider, err := NewLegacyProvider(repo, nil)
 	if err != nil {
 		t.Fatalf("NewLegacyProvider: %v", err)
 	}
@@ -122,7 +122,7 @@ func TestAggregateProviderReadsTheSameRegistry(t *testing.T) {
 	registry := hostFixture(t)
 	provider.SetRegistry(registry)
 	ctx := storage.WithTenantContext(context.Background(), "acme")
-	legacy, err := NewLegacyProvider(fakeLegacyRepository{}, nil, nil)
+	legacy, err := NewLegacyProvider(fakeLegacyRepository{}, nil)
 	if err != nil {
 		t.Fatalf("NewLegacyProvider: %v", err)
 	}

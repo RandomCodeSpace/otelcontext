@@ -82,34 +82,47 @@ const eventClientQueue = 256
 type clientFilter struct {
 	conn    *websocket.Conn
 	send    chan []byte
+	done    chan struct{} // closed once under h.mu when removed; nil is harmless in tests
 	service string
 	tenant  string
-	closed  atomic.Bool
 	// seeded is set once the connect-time full snapshot has been attempted.
 	// The revision loop skips an unseeded client: an incremental snapshot
 	// delivered ahead of the reset seed would be applied to nothing.
 	seeded atomic.Bool
 }
 
-// matches reports whether an entry belongs to this client's scope.
-func (cf *clientFilter) matches(tenant, service string) bool {
+// matches reports whether an entry belongs to this client's tenant and copied
+// service filter.
+func (cf *clientFilter) matches(serviceFilter, tenant, service string) bool {
 	if cf.tenant != "" && cf.tenant != tenant {
 		return false
 	}
-	return cf.service == "" || cf.service == service
+	return serviceFilter == "" || serviceFilter == service
 }
 
-// enqueue hands a message to the client's writer goroutine. It reports false
-// when the queue is full — the caller then disconnects the client.
-func (cf *clientFilter) enqueue(msg []byte) bool {
-	if cf.closed.Load() {
-		return false
+type enqueueResult uint8
+
+const (
+	enqueueOK enqueueResult = iota
+	enqueueClosed
+	enqueueFull
+)
+
+// enqueue hands a message to the client's writer goroutine. send is never
+// closed because several goroutines write to it; done signals shutdown instead.
+func (cf *clientFilter) enqueue(msg []byte) enqueueResult {
+	select {
+	case <-cf.done:
+		return enqueueClosed
+	default:
 	}
 	select {
+	case <-cf.done:
+		return enqueueClosed
 	case cf.send <- msg:
-		return true
+		return enqueueOK
 	default:
-		return false
+		return enqueueFull
 	}
 }
 
@@ -361,20 +374,34 @@ func (h *EventHub) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 	// Check for initial service filter from query params
 	initialService := r.URL.Query().Get("service")
 	cf := h.addClient(conn, initialService, connTenantScope(r))
+	if cf == nil {
+		releaseSlot()
+		_ = conn.Close(websocket.StatusGoingAway, "server shutting down")
+		return
+	}
 
-	h.writerWg.Add(1)
 	go func() { // #nosec G118 -- long-lived WS writer goroutine outlives the HTTP request intentionally
 		defer h.writerWg.Done()
 		defer releaseSlot()
-		for msg := range cf.send {
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			err := conn.Write(ctx, websocket.MessageText, msg)
-			cancel()
-			if err != nil {
-				slog.Debug("Event WS send failed", "error", err)
-				h.removeClient(conn)
-				_ = conn.Close(websocket.StatusGoingAway, "write error")
+		for {
+			select {
+			case <-cf.done:
 				return
+			default:
+			}
+			select {
+			case <-cf.done:
+				return
+			case msg := <-cf.send:
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				err := conn.Write(ctx, websocket.MessageText, msg)
+				cancel()
+				if err != nil {
+					slog.Debug("Event WS send failed", "error", err)
+					h.removeClient(conn)
+					_ = conn.Close(websocket.StatusGoingAway, "write error")
+					return
+				}
 			}
 		}
 	}()
@@ -414,11 +441,21 @@ func (h *EventHub) addClient(c *websocket.Conn, service, tenant string) *clientF
 	cf := &clientFilter{
 		conn:    c,
 		send:    make(chan []byte, eventClientQueue),
+		done:    make(chan struct{}),
 		service: service,
 		tenant:  tenant,
 	}
+	// Register and take the writerWg slot under h.mu so Stop cannot start
+	// waiting before this writer is counted or miss closing its done channel.
 	h.mu.Lock()
+	select {
+	case <-h.stopCh:
+		h.mu.Unlock()
+		return nil
+	default:
+	}
 	h.clients[c] = cf
+	h.writerWg.Add(1)
 	h.mu.Unlock()
 	if h.onConn != nil {
 		h.onConn()
@@ -426,32 +463,37 @@ func (h *EventHub) addClient(c *websocket.Conn, service, tenant string) *clientF
 	return cf
 }
 
-func (h *EventHub) removeClient(c *websocket.Conn) {
+func (h *EventHub) removeClient(c *websocket.Conn) bool {
 	h.mu.Lock()
 	cf, ok := h.clients[c]
-	delete(h.clients, c)
+	if ok {
+		delete(h.clients, c)
+		if cf.done != nil {
+			close(cf.done)
+		}
+	}
 	h.mu.Unlock()
 	if !ok {
-		return
-	}
-	// Closing the queue is what stops the writer goroutine; the CAS guard
-	// makes every removal path idempotent.
-	if cf.closed.CompareAndSwap(false, true) {
-		close(cf.send)
+		return false
 	}
 	if h.onDisc != nil {
 		h.onDisc()
 	}
+	return true
 }
 
 // deliver enqueues one message, disconnecting a client whose queue is full.
 func (h *EventHub) deliver(cf *clientFilter, msg []byte) {
-	if cf.enqueue(msg) {
+	if cf.enqueue(msg) != enqueueFull {
+		return
+	}
+	if !h.removeClient(cf.conn) {
 		return
 	}
 	slog.Warn("Event WS client removed: write queue full", "queue", eventClientQueue)
-	h.removeClient(cf.conn)
-	_ = cf.conn.Close(websocket.StatusPolicyViolation, "client too slow")
+	if cf.conn != nil {
+		_ = cf.conn.Close(websocket.StatusPolicyViolation, "client too slow")
+	}
 }
 
 func (h *EventHub) updateClientFilter(c *websocket.Conn, service string) {
@@ -536,14 +578,19 @@ func (h *EventHub) groupByScopeLocked() map[scopeKey][]*clientFilter {
 // flushBatches flushes buffered logs and metrics to clients, respecting each
 // client's tenant scope first and its service filter second.
 func (h *EventHub) flushBatches() {
+	type batchClient struct {
+		cf      *clientFilter
+		service string
+	}
 	h.mu.Lock()
 	logs := h.logBuffer
 	h.logBuffer = make([]LogEntry, 0, 100)
 	metrics := h.metricBuffer
 	h.metricBuffer = make([]MetricEntry, 0, 100)
-	clients := make([]*clientFilter, 0, len(h.clients))
+	// Copy service under h.mu because updateClientFilter writes it concurrently.
+	clients := make([]batchClient, 0, len(h.clients))
 	for _, cf := range h.clients {
-		clients = append(clients, cf)
+		clients = append(clients, batchClient{cf: cf, service: cf.service})
 	}
 	h.mu.Unlock()
 
@@ -551,11 +598,11 @@ func (h *EventHub) flushBatches() {
 		return
 	}
 
-	for _, cf := range clients {
+	for _, c := range clients {
 		// 1. Filter Logs
 		clientLogs := make([]LogEntry, 0)
 		for _, l := range logs {
-			if cf.matches(l.Tenant, l.ServiceName) {
+			if c.cf.matches(c.service, l.Tenant, l.ServiceName) {
 				clientLogs = append(clientLogs, l)
 			}
 		}
@@ -563,17 +610,17 @@ func (h *EventHub) flushBatches() {
 		// 2. Filter Metrics
 		clientMetrics := make([]MetricEntry, 0)
 		for _, m := range metrics {
-			if cf.matches(m.Tenant, m.ServiceName) {
+			if c.cf.matches(c.service, m.Tenant, m.ServiceName) {
 				clientMetrics = append(clientMetrics, m)
 			}
 		}
 
 		// 3. Send Batches
 		if len(clientLogs) > 0 {
-			h.sendBatch(cf, "logs", clientLogs)
+			h.sendBatch(c.cf, "logs", clientLogs)
 		}
 		if len(clientMetrics) > 0 {
-			h.sendBatch(cf, "metrics", clientMetrics)
+			h.sendBatch(c.cf, "metrics", clientMetrics)
 		}
 	}
 }
@@ -764,17 +811,24 @@ func (h *EventHub) computeSnapshot(ctx context.Context, service string) *LiveSna
 
 func (h *EventHub) Stop() {
 	h.stopOnce.Do(func() {
-		close(h.stopCh)
-		// Close every client queue so the writer goroutines exit; without
-		// this an idle client keeps one goroutine parked on its channel.
+		// Close stopCh and every client's done channel under h.mu so addClient
+		// cannot register a writer after we begin waiting.
 		h.mu.Lock()
+		close(h.stopCh)
+		conns := make([]*websocket.Conn, 0, len(h.clients))
 		for c, cf := range h.clients {
 			delete(h.clients, c)
-			if cf.closed.CompareAndSwap(false, true) {
-				close(cf.send)
+			if cf.done != nil {
+				close(cf.done)
+			}
+			if c != nil {
+				conns = append(conns, c)
 			}
 		}
 		h.mu.Unlock()
+		for _, c := range conns {
+			_ = c.CloseNow()
+		}
 		h.writerWg.Wait()
 	})
 }

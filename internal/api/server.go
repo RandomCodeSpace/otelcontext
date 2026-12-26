@@ -9,7 +9,6 @@ import (
 
 	"github.com/RandomCodeSpace/otelcontext/internal/aggregate"
 	"github.com/RandomCodeSpace/otelcontext/internal/cache"
-	"github.com/RandomCodeSpace/otelcontext/internal/graph"
 	"github.com/RandomCodeSpace/otelcontext/internal/graphrag"
 	"github.com/RandomCodeSpace/otelcontext/internal/prometheus"
 	"github.com/RandomCodeSpace/otelcontext/internal/realtime"
@@ -25,7 +24,6 @@ type Server struct {
 	eventHub *realtime.EventHub
 	metrics  *telemetry.Metrics
 	cache    *cache.TTLCache
-	graph    *graph.Graph       // in-memory service dependency graph (may be nil before first build)
 	graphRAG *graphrag.GraphRAG // layered GraphRAG for advanced queries
 	// topology is selected once from AGGREGATE_MODE before listeners start.
 	// It owns the existing service-map and system-graph reads; instanceGraph
@@ -160,11 +158,6 @@ func NewServer(repo *storage.Repository, hub *realtime.Hub, eventHub *realtime.E
 	}
 	metrics.RegisterReadCache("api_ttl", s.cache.Len)
 	return s
-}
-
-// SetGraph wires the in-memory service graph into the API server.
-func (s *Server) SetGraph(g *graph.Graph) {
-	s.graph = g
 }
 
 // SetPrometheusClient enables retained metrics and PromQL for its bound tenant.

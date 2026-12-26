@@ -219,17 +219,6 @@ func (r *Repository) UpdateLogInsight(ctx context.Context, logID uint, insight s
 	return nil
 }
 
-// PurgeLogs deletes logs older than the given timestamp in a single statement.
-// Suitable for SQLite; for Postgres at large retention volumes prefer PurgeLogsBatched.
-func (r *Repository) PurgeLogs(olderThan time.Time) (int64, error) {
-	result := r.db.Where("timestamp < ?", olderThan).Delete(&Log{})
-	if result.Error != nil {
-		return 0, fmt.Errorf("failed to purge logs: %w", result.Error)
-	}
-	slog.Info("Logs purged", "count", result.RowsAffected, "cutoff", olderThan)
-	return result.RowsAffected, nil
-}
-
 // PurgeLogsBatched deletes logs in bounded chunks to avoid long locks and bloat on Postgres/MySQL.
 // On SQLite it falls through to a single-statement delete.
 //
@@ -237,35 +226,18 @@ func (r *Repository) PurgeLogs(olderThan time.Time) (int64, error) {
 // does NOT filter by tenant. All rows older than olderThan are purged across
 // every tenant. Never expose this on a tenant-scoped API surface.
 func (r *Repository) PurgeLogsBatched(ctx context.Context, olderThan time.Time, batchSize int, sleep time.Duration) (int64, error) {
-	if batchSize <= 0 {
-		batchSize = 10_000
-	}
 	driver := strings.ToLower(r.driver)
 	if driver == "sqlite" || driver == "" {
 		result := r.db.WithContext(ctx).Where("timestamp < ?", olderThan).Delete(&Log{})
 		return result.RowsAffected, result.Error
 	}
+	return r.deleteBatched(ctx, "logs", "timestamp < ?", "batched purge logs", batchSize, sleep, olderThan)
+}
 
-	var total int64
-	for {
-		if err := ctx.Err(); err != nil {
-			return total, err
-		}
-		result := r.db.WithContext(ctx).Exec(
-			batchedDeleteSQL(driver, "logs", "timestamp < ?"),
-			olderThan, batchSize,
-		)
-		if result.Error != nil {
-			return total, fmt.Errorf("batched purge logs: %w", result.Error)
-		}
-		total += result.RowsAffected
-		if result.RowsAffected < int64(batchSize) {
-			return total, nil
-		}
-		select {
-		case <-ctx.Done():
-			return total, ctx.Err()
-		case <-time.After(sleep):
-		}
-	}
+// PurgeTenantLogsBatched deletes logs older than olderThan for the tenant on ctx.
+// It batches on every driver, including SQLite, so the single writer lock is
+// released between chunks.
+func (r *Repository) PurgeTenantLogsBatched(ctx context.Context, olderThan time.Time, batchSize int, sleep time.Duration) (int64, error) {
+	tenant := TenantFromContext(ctx)
+	return r.deleteBatched(ctx, "logs", "tenant_id = ? AND timestamp < ?", "batched purge tenant logs", batchSize, sleep, tenant, olderThan)
 }

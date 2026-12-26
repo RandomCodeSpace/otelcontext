@@ -129,8 +129,9 @@ func (s *Sketch) PopulatedBins() int {
 		return 0
 	}
 	n := 0
-	for i := s.minIdx; i <= s.maxIdx; i++ {
-		if s.bins[i-s.minIdx] != 0 {
+	used := s.maxIdx - s.minIdx + 1
+	for _, c := range s.bins[:used] {
+		if c != 0 {
 			n++
 		}
 	}
@@ -148,7 +149,7 @@ func (s *Sketch) Observe(value float64) {
 		return
 	}
 	s.count++
-	s.sum += value
+	s.sum = addFiniteSum(s.sum, value)
 	if value <= 0 {
 		s.zeroCount++
 		return
@@ -166,7 +167,7 @@ func (s *Sketch) ObserveN(value float64, n uint64) {
 		return
 	}
 	s.count += n
-	s.sum += value * float64(n)
+	s.sum = addFiniteSum(s.sum, value*float64(n))
 	if value <= 0 {
 		s.zeroCount += n
 		return
@@ -201,8 +202,20 @@ func (s *Sketch) ObserveBucket(index int32, n uint64) {
 		return
 	}
 	s.count += n
-	s.sum += sketchValue(index, s.scale) * float64(n)
+	s.sum = addFiniteSum(s.sum, sketchValue(index, s.scale)*float64(n))
 	s.add(index, n)
+}
+
+// addFiniteSum adds b to a and clamps overflow, so that extreme values do not
+// leave an infinite sum.
+func addFiniteSum(a, b float64) float64 { return clampFinite(a + b) }
+
+// clampFinite replaces an infinity with the largest finite value of that sign.
+func clampFinite(v float64) float64 {
+	if math.IsInf(v, 0) {
+		return math.Copysign(math.MaxFloat64, v)
+	}
+	return v
 }
 
 // Quantile returns the estimated q-quantile of the observed values, for q in
@@ -229,14 +242,15 @@ func (s *Sketch) Quantile(q float64) float64 {
 		return 0
 	}
 	cum := s.zeroCount
-	for i := s.minIdx; i <= s.maxIdx; i++ {
-		c := s.bins[i-s.minIdx]
+	used := s.maxIdx - s.minIdx + 1
+	for pos := int32(0); pos < used; pos++ {
+		c := s.bins[pos]
 		if c == 0 {
 			continue
 		}
 		cum += uint64(c)
 		if float64(cum) > rank {
-			return sketchValue(i, s.scale)
+			return sketchValue(s.minIdx+pos, s.scale)
 		}
 	}
 	return sketchValue(s.maxIdx, s.scale)
@@ -263,7 +277,7 @@ func (s *Sketch) Merge(other *Sketch) {
 	}
 
 	s.count += src.count
-	s.sum += src.sum
+	s.sum = addFiniteSum(s.sum, src.sum)
 	s.zeroCount += src.zeroCount
 	s.saturations += src.saturations
 	if src.collapsed {
@@ -272,9 +286,10 @@ func (s *Sketch) Merge(other *Sketch) {
 	if !src.hasBins {
 		return
 	}
-	for i := src.minIdx; i <= src.maxIdx; i++ {
-		if c := src.bins[i-src.minIdx]; c != 0 {
-			s.add(i, uint64(c))
+	used := src.maxIdx - src.minIdx + 1
+	for pos := int32(0); pos < used; pos++ {
+		if c := src.bins[pos]; c != 0 {
+			s.add(src.minIdx+pos, uint64(c))
 		}
 	}
 }
@@ -306,20 +321,21 @@ func (s *Sketch) downscale(target uint8) {
 	newMin := s.minIdx >> shift
 	newMax := s.maxIdx >> shift
 	var folded [SketchMaxBins]uint32
-	for i := s.minIdx; i <= s.maxIdx; i++ {
-		c := s.bins[i-s.minIdx]
+	used := s.maxIdx - s.minIdx + 1
+	for pos := int32(0); pos < used; pos++ {
+		c := s.bins[pos]
 		if c == 0 {
 			continue
 		}
-		pos := (i >> shift) - newMin
-		total := uint64(folded[pos]) + uint64(c)
+		dst := ((s.minIdx + pos) >> shift) - newMin
+		total := uint64(folded[dst]) + uint64(c)
 		if total > math.MaxUint32 {
-			folded[pos] = math.MaxUint32
+			folded[dst] = math.MaxUint32
 			s.binTotal -= total - math.MaxUint32
 			s.saturations++
 			continue
 		}
-		folded[pos] = uint32(total)
+		folded[dst] = uint32(total)
 	}
 	s.bins = folded
 	s.minIdx, s.maxIdx = newMin, newMax
@@ -342,15 +358,17 @@ func (s *Sketch) add(index int32, n uint64) {
 
 	switch {
 	case index > s.maxIdx:
-		if index-s.minIdx >= SketchMaxBins {
-			s.collapseTo(index - SketchMaxBins + 1)
+		// Use int64 so distant positive and negative indexes cannot wrap int32.
+		if int64(index)-int64(s.minIdx) >= int64(SketchMaxBins) {
+			s.collapseTo(int32(int64(index) - int64(SketchMaxBins) + 1)) // #nosec G115 -- index > s.minIdx+SketchMaxBins-1 >= MinInt32+SketchMaxBins-1
 		}
 		s.maxIdx = index
 	case index < s.minIdx:
-		lowest := s.maxIdx - SketchMaxBins + 1
-		if index < lowest {
-			s.extendTo(lowest)
-			index = lowest
+		lowest := int64(s.maxIdx) - int64(SketchMaxBins) + 1
+		if int64(index) < lowest {
+			low32 := int32(lowest) // #nosec G115 -- lowest > int64(index) >= MinInt32 and lowest <= MaxInt32
+			s.extendTo(low32)
+			index = low32
 			s.collapsed = true
 		} else {
 			s.extendTo(index)
@@ -378,10 +396,13 @@ func (s *Sketch) addAt(pos int32, n uint64) uint64 {
 }
 
 // extendTo lowers the window floor to newMin, shifting the populated bins up.
-// The caller guarantees newMin < minIdx and maxIdx-newMin < SketchMaxBins.
+// The caller guarantees newMin <= minIdx and maxIdx-newMin < SketchMaxBins.
 func (s *Sketch) extendTo(newMin int32) {
-	shift := s.minIdx - newMin
-	used := s.maxIdx - s.minIdx + 1
+	shift := int64(s.minIdx) - int64(newMin)
+	if shift <= 0 {
+		return
+	}
+	used := int64(s.maxIdx) - int64(s.minIdx) + 1
 	copy(s.bins[shift:shift+used], s.bins[:used])
 	clear(s.bins[:shift])
 	s.minIdx = newMin
@@ -391,11 +412,19 @@ func (s *Sketch) extendTo(newMin int32) {
 // into the bin at newMin (DDSketch collapse-lowest). The caller guarantees
 // newMin > minIdx.
 func (s *Sketch) collapseTo(newMin int32) {
-	shift := newMin - s.minIdx
-	used := s.maxIdx - s.minIdx + 1
+	// Use int64 because the floor jump can exceed int32 across extreme indexes.
+	shift := int64(newMin) - int64(s.minIdx)
+	if shift <= 0 {
+		return
+	}
+	used := int64(s.maxIdx) - int64(s.minIdx) + 1
 
+	limit := shift
+	if limit > used {
+		limit = used
+	}
 	var merged uint64
-	for i := int32(0); i < shift && i < used; i++ {
+	for i := int64(0); i < limit; i++ {
 		merged += uint64(s.bins[i])
 	}
 
@@ -418,18 +447,18 @@ func (s *Sketch) collapseTo(newMin int32) {
 // collapseToBinCap collapses the lowest bins until at most limit bins are
 // populated, so the sketch fits the serialized bin budget. Totals are preserved.
 func (s *Sketch) collapseToBinCap(limit int) {
-	if s.PopulatedBins() <= limit {
+	if !s.hasBins || s.PopulatedBins() <= limit {
 		return
 	}
 	seen := 0
 	floor := s.minIdx
-	for i := s.maxIdx; i >= s.minIdx; i-- {
-		if s.bins[i-s.minIdx] == 0 {
+	for pos := s.maxIdx - s.minIdx; pos >= 0; pos-- {
+		if s.bins[pos] == 0 {
 			continue
 		}
 		seen++
 		if seen == limit {
-			floor = i
+			floor = s.minIdx + pos
 			break
 		}
 	}
@@ -463,6 +492,8 @@ func sketchIndex(value float64, scale uint8) int32 {
 // which sits equidistant in relative terms from both boundaries and so attains
 // the (base-1)/(base+1) worst-case relative error.
 func sketchValue(index int32, scale uint8) float64 {
-	upper := math.Exp2(math.Ldexp(float64(index+1), -int(scale)))
-	return 2 * upper / (sketchBase(scale) + 1)
+	// Add 1 in float64 so index == math.MaxInt32 does not wrap to MinInt32.
+	upper := math.Exp2(math.Ldexp(float64(index)+1, -int(scale)))
+	// The top bucket ends above MaxFloat64, and JSON cannot hold an infinity.
+	return clampFinite(2 * upper / (sketchBase(scale) + 1))
 }

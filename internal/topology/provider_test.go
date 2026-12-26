@@ -65,7 +65,7 @@ func TestLegacyProviderExplicitRangeUsesLegacyTopology(t *testing.T) {
 		},
 		Edges: []storage.ServiceMapEdge{{Source: "gateway", Target: "legacy-payments", CallCount: 3}},
 	}}
-	provider, err := NewLegacyProvider(repo, nil, nil)
+	provider, err := NewLegacyProvider(repo, nil)
 	if err != nil {
 		t.Fatalf("NewLegacyProvider: %v", err)
 	}
@@ -109,7 +109,7 @@ func TestAggregateProjectionCarriesLatestSketchProvenance(t *testing.T) {
 }
 
 func TestLegacyProviderReturnsNonNilEmptySlices(t *testing.T) {
-	provider, err := NewLegacyProvider(fakeLegacyRepository{result: &storage.ServiceMapMetrics{}}, nil, nil)
+	provider, err := NewLegacyProvider(fakeLegacyRepository{result: &storage.ServiceMapMetrics{}}, nil)
 	if err != nil {
 		t.Fatalf("NewLegacyProvider: %v", err)
 	}

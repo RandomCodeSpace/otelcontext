@@ -6,10 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"runtime"
+	"runtime/debug"
 	"strings"
 	"time"
-
-	"runtime"
 
 	"github.com/RandomCodeSpace/otelcontext/internal/aggregate"
 	"github.com/RandomCodeSpace/otelcontext/internal/authn"
@@ -454,7 +454,7 @@ func (s *MetricsServer) exportMetrics(ctx context.Context, req *colmetricspb.Exp
 	var projectionRejected metricRejections
 	var localPending uint64
 
-	for _, resourceMetrics := range req.ResourceMetrics {
+	for _, resourceMetrics := range req.GetResourceMetrics() {
 		resourceAttrs := resourceMetrics.GetResource().GetAttributes()
 		pointRejections := &rejected
 		if acknowledged[resourceMetrics] {
@@ -680,6 +680,23 @@ func (s *MetricsServer) exportNumberPoints(
 	}
 }
 
+// recoverOTLPExportPanic turns an errgroup closure panic into a generic gRPC
+// Internal error so a bad batch cannot crash the process or leak panic details.
+// Callers must defer it directly from the closure.
+func recoverOTLPExportPanic(signal string, metrics *telemetry.Metrics, errp *error) {
+	if r := recover(); r != nil {
+		slog.Error("otlp export worker panic",
+			"signal", signal,
+			"panic", r,
+			"stack", string(debug.Stack()),
+		)
+		if metrics != nil && metrics.PanicsRecoveredTotal != nil {
+			metrics.PanicsRecoveredTotal.WithLabelValues("otlp_export").Inc()
+		}
+		*errp = grpcstatus.Error(codes.Internal, "internal error processing OTLP "+signal)
+	}
+}
+
 // Export handles incoming OTLP trace data.
 func (s *TraceServer) Export(ctx context.Context, req *coltracepb.ExportTraceServiceRequest) (response *coltracepb.ExportTraceServiceResponse, exportErr error) {
 	// Refuse malformed ids once, before anything else sees the request:
@@ -706,7 +723,8 @@ func (s *TraceServer) Export(ctx context.Context, req *coltracepb.ExportTraceSer
 		s.metrics.RecordExportResult("traces", exportErr == nil, time.Since(start))
 	}()
 	defer func() { s.metrics.ObserveIngestDuration("traces", time.Since(start)) }()
-	slog.Debug("📥 [TRACES] Received Request", "resource_spans", len(req.ResourceSpans))
+	resourceSpansList := req.GetResourceSpans()
+	slog.Debug("📥 [TRACES] Received Request", "resource_spans", len(resourceSpansList))
 
 	type batchResult struct {
 		spans   []storage.Span
@@ -726,14 +744,17 @@ func (s *TraceServer) Export(ctx context.Context, req *coltracepb.ExportTraceSer
 		exemplarRes *ExemplarReservation
 	}
 
-	results := make([]batchResult, len(req.ResourceSpans))
+	results := make([]batchResult, len(resourceSpansList))
 
 	g, _ := errgroup.WithContext(ctx)
 	g.SetLimit(runtime.GOMAXPROCS(0) * 4)
 
-	for idx, resourceSpans := range req.ResourceSpans {
-		g.Go(func() error {
-			slots := scanResourceSlots(resourceSpans.Resource.Attributes)
+	for idx, resourceSpans := range resourceSpansList {
+		g.Go(func() (err error) {
+			defer recoverOTLPExportPanic("traces", s.metrics, &err)
+
+			resourceAttrs := resourceSpans.GetResource().GetAttributes()
+			slots := scanResourceSlots(resourceAttrs)
 			serviceName := resolveServiceIdentity(slots, s.metrics, "traces")
 
 			if !shouldIngestService(serviceName, s.allowedServices, s.excludedServices) {
@@ -741,7 +762,7 @@ func (s *TraceServer) Export(ctx context.Context, req *coltracepb.ExportTraceSer
 				return nil
 			}
 
-			tenantID := resolveTenant(ctx, resourceSpans.Resource.Attributes, s.defaultTenant, s.trustResourceTenant)
+			tenantID := resolveTenant(ctx, resourceAttrs, s.defaultTenant, s.trustResourceTenant)
 			// Pre-sample, like the topology observer: host identity must not
 			// depend on SAMPLING_RATE (#279).
 			registerResource(s.resourceRegistry, tenantID, serviceName, slots, topology.SignalTraces, start)
@@ -754,8 +775,10 @@ func (s *TraceServer) Export(ctx context.Context, req *coltracepb.ExportTraceSer
 			traceIdx := make(map[string]int)
 			var localHasErr, localHasSlow bool
 			// One reservation per resource batch; nil when no exemplar policy
-			// is wired (legacy/shadow), which every method tolerates.
+			// is wired (legacy/shadow), which every method tolerates. Publish
+			// immediately so an error or panic releases any reserved bytes.
 			exemplarRes := s.exemplar.NewReservation()
+			results[idx].exemplarRes = exemplarRes
 
 			// Aggregate accounting. One arrival time for the whole Export
 			// request (#160), captured above as `start`.
@@ -1039,7 +1062,12 @@ func (s *TraceServer) Export(ctx context.Context, req *coltracepb.ExportTraceSer
 		})
 	}
 
-	_ = g.Wait()
+	if err := g.Wait(); err != nil {
+		for _, r := range results {
+			r.exemplarRes.Release()
+		}
+		return nil, err
+	}
 
 	// Merge results after all goroutines complete (no lock contention)
 	var spansToInsert []storage.Span
@@ -1228,21 +1256,25 @@ func (s *LogsServer) Export(ctx context.Context, req *collogspb.ExportLogsServic
 	defer func() { s.metrics.ObserveIngestDuration("logs", time.Since(start)) }()
 	// slog.Debug("📥 [LOGS] Received Request", "resource_logs", len(req.ResourceLogs))
 
-	logResults := make([][]storage.Log, len(req.ResourceLogs))
+	resourceLogsList := req.GetResourceLogs()
+	logResults := make([][]storage.Log, len(resourceLogsList))
 	// Per-resource tenant, parallel to logResults, so the merge below can
 	// charge each tenant its own pipeline admission slot (#194 finding 12).
-	logTenants := make([]string, len(req.ResourceLogs))
+	logTenants := make([]string, len(resourceLogsList))
 	// One reducer per resource batch (reduction is request-local and not
 	// concurrency-safe); merged into one after the group finishes.
-	reducers := make([]*aggregate.Reducer, len(req.ResourceLogs))
+	reducers := make([]*aggregate.Reducer, len(resourceLogsList))
 	// Per-resource exemplar reservations, merged by tenant below (#201 Q4).
-	logReservations := make([]*ExemplarReservation, len(req.ResourceLogs))
+	logReservations := make([]*ExemplarReservation, len(resourceLogsList))
 
 	g, _ := errgroup.WithContext(ctx)
 
-	for idx, resourceLogs := range req.ResourceLogs {
-		g.Go(func() error {
-			slots := scanResourceSlots(resourceLogs.Resource.Attributes)
+	for idx, resourceLogs := range resourceLogsList {
+		g.Go(func() (err error) {
+			defer recoverOTLPExportPanic("logs", s.metrics, &err)
+
+			resourceAttrs := resourceLogs.GetResource().GetAttributes()
+			slots := scanResourceSlots(resourceAttrs)
 			serviceName := resolveServiceIdentity(slots, s.metrics, "logs")
 
 			if !shouldIngestService(serviceName, s.allowedServices, s.excludedServices) {
@@ -1250,12 +1282,14 @@ func (s *LogsServer) Export(ctx context.Context, req *collogspb.ExportLogsServic
 				return nil
 			}
 
-			tenantID := resolveTenant(ctx, resourceLogs.Resource.Attributes, s.defaultTenant, s.trustResourceTenant)
+			tenantID := resolveTenant(ctx, resourceAttrs, s.defaultTenant, s.trustResourceTenant)
 			registerResource(s.resourceRegistry, tenantID, serviceName, slots, topology.SignalLogs, start)
 			registerInstanceResource(s.instanceGraph, tenantID, serviceName, slots, topology.SignalLogs, start)
 
 			localLogs := make([]storage.Log, 0)
+			// Publish immediately so an error or panic releases any reserved bytes.
 			exemplarRes := s.exemplar.NewReservation()
+			logReservations[idx] = exemplarRes
 
 			var reducer *aggregate.Reducer
 			if s.aggregateEngine != nil {
@@ -1322,13 +1356,17 @@ func (s *LogsServer) Export(ctx context.Context, req *collogspb.ExportLogsServic
 
 			logResults[idx] = localLogs
 			logTenants[idx] = tenantID
-			logReservations[idx] = exemplarRes
 
 			return nil
 		})
 	}
 
-	_ = g.Wait()
+	if err := g.Wait(); err != nil {
+		for _, res := range logReservations {
+			res.Release()
+		}
+		return nil, err
+	}
 
 	// Merge results after all goroutines complete (no lock contention)
 	var logsToInsert []storage.Log

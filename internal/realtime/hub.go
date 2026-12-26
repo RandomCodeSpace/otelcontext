@@ -148,7 +148,6 @@ type client struct {
 	// only happens when authentication is not configured (development) — a
 	// scoped socket never receives another tenant's entries.
 	tenant string
-	closed atomic.Bool // guards against double-close of send channel
 }
 
 // NewHub creates a new buffered WebSocket hub.
@@ -208,15 +207,11 @@ func (h *Hub) Run() {
 		select {
 		case <-h.stopCh:
 			h.flush()
-			// Close every client's send channel so the writer goroutines
-			// (blocked on `for msg := range c.send`) wake up and exit.
-			// Without this, writerWg.Wait() in Stop() hangs whenever any
-			// connected client is idle. CAS guard mirrors the unregister
-			// handler so concurrent close paths can't double-close.
+			// Close every remaining client's send channel so writer goroutines
+			// wake up and exit. Only Run closes c.send.
 			for c := range h.clients {
-				if c.closed.CompareAndSwap(false, true) {
-					close(c.send)
-				}
+				delete(h.clients, c)
+				close(c.send)
 			}
 			return
 
@@ -243,9 +238,7 @@ func (h *Hub) Run() {
 		case c := <-h.unregister:
 			if _, ok := h.clients[c]; ok {
 				delete(h.clients, c)
-				if c.closed.CompareAndSwap(false, true) {
-					close(c.send)
-				}
+				close(c.send)
 				slog.Info("🔌 WebSocket client disconnected", "total", len(h.clients))
 				if h.onConnectionChange != nil {
 					h.onConnectionChange(len(h.clients))
@@ -355,9 +348,7 @@ func (h *Hub) publishTopologyRefresh() {
 	}
 	for _, client := range slow {
 		delete(h.clients, client)
-		if client.closed.CompareAndSwap(false, true) {
-			close(client.send)
-		}
+		close(client.send)
 		slog.Warn("Hub: slow client removed", "total", len(h.clients))
 		if h.onConnectionChange != nil {
 			h.onConnectionChange(len(h.clients))
@@ -433,9 +424,7 @@ func broadcastTagged[T tenantTagged](h *Hub, batchType string, entries []T) {
 	}
 	for _, c := range slow {
 		delete(h.clients, c)
-		if c.closed.CompareAndSwap(false, true) {
-			close(c.send)
-		}
+		close(c.send)
 		slog.Warn("Hub: slow client removed", "total", len(h.clients))
 		if h.onConnectionChange != nil {
 			h.onConnectionChange(len(h.clients))
@@ -647,18 +636,10 @@ func (h *Hub) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 		// goroutine alive for this client.
 		defer releaseSlot()
 		defer func() {
-			// An unconditional send here is what wedged Stop(): the run loop
-			// returns on stopCh and then nothing drains h.unregister, so this
-			// goroutine blocks forever and writerWg.Wait() never returns.
-			// Select on stopCh so the send is abandoned the moment the drain
-			// side is gone; the CAS guard makes the direct close safe against
-			// the run loop's own stop-path close.
+			// Abandon unregister once Run has exited. Only Run closes c.send.
 			select {
 			case h.unregister <- c:
 			case <-h.stopCh:
-				if c.closed.CompareAndSwap(false, true) {
-					close(c.send)
-				}
 			}
 			_ = conn.Close(websocket.StatusNormalClosure, "closing")
 		}()
@@ -682,13 +663,11 @@ func (h *Hub) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 	}
-	// Force the writer goroutine to exit once the conn is dead, otherwise
-	// it stays blocked on `for msg := range c.send` until the next broadcast
-	// happens to be selected for this client — which leaks the admission
-	// slot and the goroutine indefinitely under low traffic. CAS guard
-	// mirrors every other close site.
-	if c.closed.CompareAndSwap(false, true) {
-		close(c.send)
+	// Ask Run to remove the client and close c.send so the writer exits even
+	// under low traffic. Only Run closes c.send.
+	select {
+	case h.unregister <- c:
+	case <-h.stopCh:
 	}
 }
 
