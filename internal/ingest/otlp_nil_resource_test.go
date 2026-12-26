@@ -278,6 +278,42 @@ func TestExportNilResource_HTTP(t *testing.T) {
 	})
 }
 
+func namedResource(service string) *resourcepb.Resource {
+	return &resourcepb.Resource{Attributes: []*commonpb.KeyValue{{
+		Key:   "service.name",
+		Value: &commonpb.AnyValue{Value: &commonpb.AnyValue_StringValue{StringValue: service}},
+	}}}
+}
+
+func errorLogRecord(now uint64, body string) *logspb.LogRecord {
+	return &logspb.LogRecord{
+		TimeUnixNano:   now,
+		SeverityText:   "ERROR",
+		SeverityNumber: logspb.SeverityNumber_SEVERITY_NUMBER_ERROR,
+		Body:           &commonpb.AnyValue{Value: &commonpb.AnyValue_StringValue{StringValue: body}},
+	}
+}
+
+func assertNoStoredLogs(t *testing.T, repo *storage.Repository) {
+	t.Helper()
+	logs, err := repo.GetRecentLogs(context.Background(), 10)
+	if err != nil {
+		t.Fatalf("GetRecentLogs: %v", err)
+	}
+	if len(logs) != 0 {
+		t.Fatalf("expected 0 stored logs after panic, got %d", len(logs))
+	}
+}
+
+func assertServiceBytesReleased(t *testing.T, policy *ExemplarPolicy, ts time.Time, services ...string) {
+	t.Helper()
+	for _, svc := range services {
+		if committed, reserved := policy.ServiceWindowBytes(storage.DefaultTenantID, svc, ts); committed != 0 || reserved != 0 {
+			t.Fatalf("service %s window bytes: committed=%d reserved=%d, want 0/0", svc, committed, reserved)
+		}
+	}
+}
+
 func TestTraceExport_PanicRecovery(t *testing.T) {
 	repo := newNilResourceTestRepo(t)
 	metrics := newPanicCounterMetrics(t)
@@ -304,12 +340,7 @@ func TestTraceExport_PanicRecovery(t *testing.T) {
 	req := &coltracepb.ExportTraceServiceRequest{
 		ResourceSpans: []*tracepb.ResourceSpans{
 			{
-				Resource: &resourcepb.Resource{
-					Attributes: []*commonpb.KeyValue{{
-						Key:   "service.name",
-						Value: &commonpb.AnyValue{Value: &commonpb.AnyValue_StringValue{StringValue: "svc-ok"}},
-					}},
-				},
+				Resource: namedResource("svc-ok"),
 				ScopeSpans: []*tracepb.ScopeSpans{{
 					Spans: []*tracepb.Span{{
 						TraceId:           bytes.Repeat([]byte{0xA1}, 16),
@@ -322,12 +353,7 @@ func TestTraceExport_PanicRecovery(t *testing.T) {
 				}},
 			},
 			{
-				Resource: &resourcepb.Resource{
-					Attributes: []*commonpb.KeyValue{{
-						Key:   "service.name",
-						Value: &commonpb.AnyValue{Value: &commonpb.AnyValue_StringValue{StringValue: "svc-panic"}},
-					}},
-				},
+				Resource: namedResource("svc-panic"),
 				ScopeSpans: []*tracepb.ScopeSpans{{
 					Spans: []*tracepb.Span{
 						{
@@ -376,22 +402,12 @@ func TestTraceExport_PanicRecovery(t *testing.T) {
 	if len(traces) != 0 {
 		t.Fatalf("expected 0 stored traces after panic, got %d", len(traces))
 	}
-	logs, err := repo.GetRecentLogs(context.Background(), 10)
-	if err != nil {
-		t.Fatalf("GetRecentLogs: %v", err)
-	}
-	if len(logs) != 0 {
-		t.Fatalf("expected 0 stored logs after panic, got %d", len(logs))
-	}
+	assertNoStoredLogs(t, repo)
 
 	if committed, reserved := policy.WindowBytes(ts); committed != 0 || reserved != 0 {
 		t.Fatalf("window bytes after trace panic: committed=%d reserved=%d, want 0/0", committed, reserved)
 	}
-	for _, svc := range []string{"svc-ok", "svc-panic"} {
-		if committed, reserved := policy.ServiceWindowBytes(storage.DefaultTenantID, svc, ts); committed != 0 || reserved != 0 {
-			t.Fatalf("service %s window bytes: committed=%d reserved=%d, want 0/0", svc, committed, reserved)
-		}
-	}
+	assertServiceBytesReleased(t, policy, ts, "svc-ok", "svc-panic")
 
 	// Verify HTTP OTLP handler surfaces the error as 500 without leaking panic details.
 	mux := http.NewServeMux()
@@ -442,36 +458,16 @@ func TestLogsExport_PanicRecovery(t *testing.T) {
 	req := &collogspb.ExportLogsServiceRequest{
 		ResourceLogs: []*logspb.ResourceLogs{
 			{
-				Resource: &resourcepb.Resource{
-					Attributes: []*commonpb.KeyValue{{
-						Key:   "service.name",
-						Value: &commonpb.AnyValue{Value: &commonpb.AnyValue_StringValue{StringValue: "svc-ok"}},
-					}},
-				},
+				Resource: namedResource("svc-ok"),
 				ScopeLogs: []*logspb.ScopeLogs{{
-					LogRecords: []*logspb.LogRecord{{
-						TimeUnixNano:   now,
-						SeverityText:   "ERROR",
-						SeverityNumber: logspb.SeverityNumber_SEVERITY_NUMBER_ERROR,
-						Body:           &commonpb.AnyValue{Value: &commonpb.AnyValue_StringValue{StringValue: "ok error log"}},
-					}},
+					LogRecords: []*logspb.LogRecord{errorLogRecord(now, "ok error log")},
 				}},
 			},
 			{
-				Resource: &resourcepb.Resource{
-					Attributes: []*commonpb.KeyValue{{
-						Key:   "service.name",
-						Value: &commonpb.AnyValue{Value: &commonpb.AnyValue_StringValue{StringValue: "svc-panic"}},
-					}},
-				},
+				Resource: namedResource("svc-panic"),
 				ScopeLogs: []*logspb.ScopeLogs{
 					{
-						LogRecords: []*logspb.LogRecord{{
-							TimeUnixNano:   now,
-							SeverityText:   "ERROR",
-							SeverityNumber: logspb.SeverityNumber_SEVERITY_NUMBER_ERROR,
-							Body:           &commonpb.AnyValue{Value: &commonpb.AnyValue_StringValue{StringValue: "reserved before panic"}},
-						}},
+						LogRecords: []*logspb.LogRecord{errorLogRecord(now, "reserved before panic")},
 					},
 					nil,
 				},
@@ -496,22 +492,12 @@ func TestLogsExport_PanicRecovery(t *testing.T) {
 		t.Fatalf("PanicsRecoveredTotal{otlp_export} = %v, want 1", got)
 	}
 
-	logs, err := repo.GetRecentLogs(context.Background(), 10)
-	if err != nil {
-		t.Fatalf("GetRecentLogs: %v", err)
-	}
-	if len(logs) != 0 {
-		t.Fatalf("expected 0 stored logs after panic, got %d", len(logs))
-	}
+	assertNoStoredLogs(t, repo)
 
 	if committed, reserved := policy.WindowBytes(ts); committed != 0 || reserved != 0 {
 		t.Fatalf("window bytes after log panic: committed=%d reserved=%d, want 0/0", committed, reserved)
 	}
-	for _, svc := range []string{"svc-ok", "svc-panic"} {
-		if committed, reserved := policy.ServiceWindowBytes(storage.DefaultTenantID, svc, ts); committed != 0 || reserved != 0 {
-			t.Fatalf("service %s window bytes: committed=%d reserved=%d, want 0/0", svc, committed, reserved)
-		}
-	}
+	assertServiceBytesReleased(t, policy, ts, "svc-ok", "svc-panic")
 }
 
 // panickingExemplarMetrics injects a panic on the second eligible log so the
@@ -543,26 +529,11 @@ func TestLogsExport_HTTPPanicRecovery(t *testing.T) {
 	now := uint64(ts.UnixNano())
 	req := &collogspb.ExportLogsServiceRequest{
 		ResourceLogs: []*logspb.ResourceLogs{{
-			Resource: &resourcepb.Resource{
-				Attributes: []*commonpb.KeyValue{{
-					Key:   "service.name",
-					Value: &commonpb.AnyValue{Value: &commonpb.AnyValue_StringValue{StringValue: "svc-http-panic"}},
-				}},
-			},
+			Resource: namedResource("svc-http-panic"),
 			ScopeLogs: []*logspb.ScopeLogs{{
 				LogRecords: []*logspb.LogRecord{
-					{
-						TimeUnixNano:   now,
-						SeverityText:   "ERROR",
-						SeverityNumber: logspb.SeverityNumber_SEVERITY_NUMBER_ERROR,
-						Body:           &commonpb.AnyValue{Value: &commonpb.AnyValue_StringValue{StringValue: "first reserved log"}},
-					},
-					{
-						TimeUnixNano:   now,
-						SeverityText:   "ERROR",
-						SeverityNumber: logspb.SeverityNumber_SEVERITY_NUMBER_ERROR,
-						Body:           &commonpb.AnyValue{Value: &commonpb.AnyValue_StringValue{StringValue: "second panics"}},
-					},
+					errorLogRecord(now, "first reserved log"),
+					errorLogRecord(now, "second panics"),
 				},
 			}},
 		}},
@@ -592,13 +563,7 @@ func TestLogsExport_HTTPPanicRecovery(t *testing.T) {
 	if got := panicCounterValue(t, metrics, "otlp_export"); got != 1 {
 		t.Fatalf("PanicsRecoveredTotal{otlp_export} = %v, want 1", got)
 	}
-	logs, err := repo.GetRecentLogs(context.Background(), 10)
-	if err != nil {
-		t.Fatalf("GetRecentLogs: %v", err)
-	}
-	if len(logs) != 0 {
-		t.Fatalf("expected 0 stored logs after HTTP panic, got %d", len(logs))
-	}
+	assertNoStoredLogs(t, repo)
 	if committed, reserved := policy.WindowBytes(ts); committed != 0 || reserved != 0 {
 		t.Fatalf("window bytes after HTTP log panic: committed=%d reserved=%d, want 0/0", committed, reserved)
 	}

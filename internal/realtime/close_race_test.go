@@ -143,6 +143,63 @@ func TestHubBroadcastDuringClientChurn(t *testing.T) {
 	srv.Close()
 }
 
+// churnAndStopEventHub connects clients, changes their filter between service x
+// and altFilter, and disconnects them. It stops the hub while the clients are
+// still active, then closes stopPub and waits for the clients.
+func churnAndStopEventHub(t *testing.T, hub *EventHub, wsURL string, cancelHub context.CancelFunc, stopPub chan struct{}, altFilter string) {
+	t.Helper()
+	var churnWg sync.WaitGroup
+	var stopSignal atomic.Bool
+	for range 6 {
+		churnWg.Add(1)
+		go func() {
+			defer churnWg.Done()
+			for i := range 6 {
+				dialCtx, dialCancel := context.WithTimeout(context.Background(), 2*time.Second)
+				conn, resp, err := websocket.Dial(dialCtx, wsURL, nil)
+				dialCancel()
+				if resp != nil && resp.Body != nil {
+					_ = resp.Body.Close()
+				}
+				if err != nil {
+					if stopSignal.Load() {
+						return
+					}
+					continue
+				}
+				filter := `{"service":"x"}`
+				if i%2 != 0 {
+					filter = altFilter
+				}
+				writeCtx, writeCancel := context.WithTimeout(context.Background(), time.Second)
+				_ = conn.Write(writeCtx, websocket.MessageText, []byte(filter))
+				writeCancel()
+				time.Sleep(2 * time.Millisecond)
+				_ = conn.CloseNow()
+			}
+		}()
+	}
+
+	// Let churn overlap with Stop to test HandleWebSocket vs Stop ordering.
+	time.Sleep(20 * time.Millisecond)
+	stopSignal.Store(true)
+	cancelHub()
+
+	stopDone := make(chan struct{})
+	go func() {
+		hub.Stop()
+		close(stopDone)
+	}()
+	select {
+	case <-stopDone:
+	case <-time.After(5 * time.Second):
+		close(stopPub)
+		t.Fatal("EventHub.Stop timed out")
+	}
+	close(stopPub)
+	churnWg.Wait()
+}
+
 // TestEventHubPublishDuringClientChurn publishes snapshots and log/metric
 // batches continuously while clients connect, change their service filter, and
 // disconnect, then stops the hub (#329).
@@ -176,58 +233,8 @@ func TestEventHubPublishDuringClientChurn(t *testing.T) {
 			}
 		}()
 
-		var churnWg sync.WaitGroup
-		var stopSignal atomic.Bool
-		for range 6 {
-			churnWg.Add(1)
-			go func() {
-				defer churnWg.Done()
-				for i := range 6 {
-					dialCtx, dialCancel := context.WithTimeout(context.Background(), 2*time.Second)
-					conn, resp, err := websocket.Dial(dialCtx, wsURL, nil)
-					dialCancel()
-					if resp != nil && resp.Body != nil {
-						_ = resp.Body.Close()
-					}
-					if err != nil {
-						if stopSignal.Load() {
-							return
-						}
-						continue
-					}
-					writeCtx, writeCancel := context.WithTimeout(context.Background(), time.Second)
-					if i%2 == 0 {
-						_ = conn.Write(writeCtx, websocket.MessageText, []byte(`{"service":"x"}`))
-					} else {
-						_ = conn.Write(writeCtx, websocket.MessageText, []byte(`{"service":"y"}`))
-					}
-					writeCancel()
-					time.Sleep(2 * time.Millisecond)
-					_ = conn.CloseNow()
-				}
-			}()
-		}
-
-		// Let churn overlap with Stop to test HandleWebSocket vs Stop ordering.
-		time.Sleep(20 * time.Millisecond)
-		stopSignal.Store(true)
-		cancel()
-
-		stopDone := make(chan struct{})
-		go func() {
-			hub.Stop()
-			close(stopDone)
-		}()
-		select {
-		case <-stopDone:
-		case <-time.After(5 * time.Second):
-			close(stopPub)
-			t.Fatal("EventHub.Stop timed out in Batches")
-		}
-
-		close(stopPub)
+		churnAndStopEventHub(t, hub, wsURL, cancel, stopPub, `{"service":"y"}`)
 		pubWg.Wait()
-		churnWg.Wait()
 		srv.Close()
 	})
 
@@ -258,57 +265,8 @@ func TestEventHubPublishDuringClientChurn(t *testing.T) {
 			}
 		}()
 
-		var churnWg sync.WaitGroup
-		var stopSignal atomic.Bool
-		for range 6 {
-			churnWg.Add(1)
-			go func() {
-				defer churnWg.Done()
-				for i := range 6 {
-					dialCtx, dialCancel := context.WithTimeout(context.Background(), 2*time.Second)
-					conn, resp, err := websocket.Dial(dialCtx, wsURL, nil)
-					dialCancel()
-					if resp != nil && resp.Body != nil {
-						_ = resp.Body.Close()
-					}
-					if err != nil {
-						if stopSignal.Load() {
-							return
-						}
-						continue
-					}
-					writeCtx, writeCancel := context.WithTimeout(context.Background(), time.Second)
-					if i%2 == 0 {
-						_ = conn.Write(writeCtx, websocket.MessageText, []byte(`{"service":"x"}`))
-					} else {
-						_ = conn.Write(writeCtx, websocket.MessageText, []byte(`{"service":""}`))
-					}
-					writeCancel()
-					time.Sleep(2 * time.Millisecond)
-					_ = conn.CloseNow()
-				}
-			}()
-		}
-
-		time.Sleep(20 * time.Millisecond)
-		stopSignal.Store(true)
-		cancel()
-
-		stopDone := make(chan struct{})
-		go func() {
-			hub.Stop()
-			close(stopDone)
-		}()
-		select {
-		case <-stopDone:
-		case <-time.After(5 * time.Second):
-			close(stopPub)
-			t.Fatal("EventHub.Stop timed out in Snapshots")
-		}
-
-		close(stopPub)
+		churnAndStopEventHub(t, hub, wsURL, cancel, stopPub, `{"service":""}`)
 		pubWg.Wait()
-		churnWg.Wait()
 		srv.Close()
 	})
 }
