@@ -202,61 +202,14 @@ func buildGraphFromTopology(snapshot topology.Snapshot) *SystemGraphResponse {
 	return resp
 }
 
-// buildGraphFromMemory converts the in-memory graph snapshot to the API response.
-// Returns nil if the graph has not been built yet.
+// buildGraphFromMemory returns the caller's tenant slice from GraphRAG, or nil
+// when GraphRAG is unset or empty for that tenant so the handler falls back to
+// the tenant-scoped DB query.
 func (s *Server) buildGraphFromMemory(ctx context.Context) *SystemGraphResponse {
-	// Prefer GraphRAG if available
 	if s.graphRAG != nil {
 		return s.buildGraphFromGraphRAG(ctx)
 	}
-	if s.graph == nil {
-		return nil
-	}
-	snap := s.graph.Snapshot()
-	if snap.UpdatedAt.IsZero() || len(snap.Nodes) == 0 {
-		return nil
-	}
-
-	nodes := make([]GraphNode, 0, len(snap.Nodes))
-	var totalErrorRate, totalLatency float64
-
-	for _, n := range snap.Nodes {
-		alerts := n.Alerts
-		if alerts == nil {
-			alerts = []string{}
-		}
-		nodes = append(nodes, GraphNode{
-			ID:          n.Name,
-			Type:        "service",
-			HealthScore: math.Round(n.HealthScore*100) / 100,
-			Status:      n.Status,
-			Metrics: NodeMetrics{
-				RequestRateRPS:    math.Round(n.RequestRateRPS*100) / 100,
-				ErrorRate:         math.Round(n.ErrorRate*1000000) / 1000000,
-				AvgLatencyMs:      math.Round(n.AvgLatencyMs*100) / 100,
-				P99LatencyMs:      math.Round(n.P99LatencyMs*100) / 100,
-				LatencyProvenance: n.LatencyProvenance,
-				SpanCount1H:       n.SpanCount,
-			},
-			Alerts: alerts,
-		})
-		totalErrorRate += n.ErrorRate
-		totalLatency += n.AvgLatencyMs
-	}
-
-	edges := make([]GraphEdge, 0, len(snap.Edges))
-	for _, e := range snap.Edges {
-		edges = append(edges, GraphEdge{
-			Source:       e.Source,
-			Target:       e.Target,
-			CallCount:    e.CallCount,
-			AvgLatencyMs: math.Round(e.AvgLatencyMs*100) / 100,
-			ErrorRate:    math.Round(e.ErrorRate*1000000) / 1000000,
-			Status:       e.Status,
-		})
-	}
-
-	return buildSummaryResponse(nodes, edges, totalErrorRate, totalLatency)
+	return nil
 }
 
 // buildGraphFromGraphRAG converts the caller's tenant slice of the GraphRAG

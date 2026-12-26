@@ -7,7 +7,6 @@ import (
 	"sort"
 	"time"
 
-	"github.com/RandomCodeSpace/otelcontext/internal/graph"
 	"github.com/RandomCodeSpace/otelcontext/internal/graphrag"
 	"github.com/RandomCodeSpace/otelcontext/internal/storage"
 )
@@ -16,21 +15,20 @@ type legacyRepository interface {
 	GetServiceMapMetrics(context.Context, time.Time, time.Time) (*storage.ServiceMapMetrics, error)
 }
 
-// LegacyProvider preserves the existing historical repository query and the
-// current GraphRAG/graph/DB preference for live topology.
+// LegacyProvider preserves the historical repository query and the
+// tenant-scoped GraphRAG-then-DB preference for live topology.
 type LegacyProvider struct {
 	HostReader
 	repo     legacyRepository
-	graph    *graph.Graph
 	graphRAG *graphrag.GraphRAG
 	now      func() time.Time
 }
 
-func NewLegacyProvider(repo legacyRepository, serviceGraph *graph.Graph, graphRAG *graphrag.GraphRAG) (*LegacyProvider, error) {
+func NewLegacyProvider(repo legacyRepository, graphRAG *graphrag.GraphRAG) (*LegacyProvider, error) {
 	if repo == nil {
 		return nil, errors.New("legacy topology provider requires a repository")
 	}
-	return &LegacyProvider{repo: repo, graph: serviceGraph, graphRAG: graphRAG, now: time.Now}, nil
+	return &LegacyProvider{repo: repo, graphRAG: graphRAG, now: time.Now}, nil
 }
 
 func (*LegacyProvider) Source() Source { return SourceLegacy }
@@ -105,47 +103,6 @@ func (p *LegacyProvider) liveSnapshot(ctx context.Context, services []string) (S
 					AvgLatencyMs: edge.AvgMs,
 					ErrorRate:    edge.ErrorRate,
 					Status:       healthStatus(legacyHealth(edge.ErrorRate, edge.AvgMs)),
-				})
-			}
-			finishSnapshot(&snap, services)
-			return snap, nil
-		}
-	}
-
-	if p.graph != nil {
-		current := p.graph.Snapshot()
-		if current != nil && !current.UpdatedAt.IsZero() && len(current.Nodes) > 0 {
-			snap := Snapshot{
-				Nodes: make([]Node, 0, len(current.Nodes)),
-				Edges: make([]Edge, 0, len(current.Edges)),
-				Meta:  Metadata{Source: SourceLegacy, Start: current.UpdatedAt.Add(-5 * time.Minute), End: current.UpdatedAt},
-			}
-			for _, node := range current.Nodes {
-				if node == nil {
-					continue
-				}
-				snap.Nodes = append(snap.Nodes, Node{
-					Name:              node.Name,
-					TotalTraces:       node.SpanCount,
-					AvgLatencyMs:      node.AvgLatencyMs,
-					RequestRateRPS:    node.RequestRateRPS,
-					ErrorRate:         node.ErrorRate,
-					P99LatencyMs:      node.P99LatencyMs,
-					LatencyProvenance: node.LatencyProvenance,
-					SpanCount:         node.SpanCount,
-					HealthScore:       node.HealthScore,
-					Status:            node.Status,
-					Alerts:            append([]string(nil), node.Alerts...),
-				})
-			}
-			for _, edge := range current.Edges {
-				snap.Edges = append(snap.Edges, Edge{
-					Source:       edge.Source,
-					Target:       edge.Target,
-					CallCount:    edge.CallCount,
-					AvgLatencyMs: edge.AvgLatencyMs,
-					ErrorRate:    edge.ErrorRate,
-					Status:       edge.Status,
 				})
 			}
 			finishSnapshot(&snap, services)

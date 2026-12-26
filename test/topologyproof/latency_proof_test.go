@@ -156,7 +156,7 @@ func TestLatencyModeProof(t *testing.T) {
 		graphRAG = newLatencyGraphRAG(t, mode, now, aggregateProvider)
 	} else {
 		graphRAG = newLatencyGraphRAG(t, mode, now, nil)
-		legacyProvider, err := topology.NewLegacyProvider(repo, nil, graphRAG)
+		legacyProvider, err := topology.NewLegacyProvider(repo, graphRAG)
 		if err != nil {
 			t.Fatalf("new legacy topology provider: %v", err)
 		}

@@ -23,7 +23,6 @@ import (
 	"github.com/RandomCodeSpace/otelcontext/internal/authn"
 	"github.com/RandomCodeSpace/otelcontext/internal/backup"
 	"github.com/RandomCodeSpace/otelcontext/internal/config"
-	"github.com/RandomCodeSpace/otelcontext/internal/graph"
 	"github.com/RandomCodeSpace/otelcontext/internal/graphrag"
 	"github.com/RandomCodeSpace/otelcontext/internal/ingest"
 	"github.com/RandomCodeSpace/otelcontext/internal/mcp"
@@ -468,43 +467,6 @@ func main() {
 		)
 	}
 
-	// 4e. Initialize In-Memory Service Graph (rebuilds from spans every 30s)
-	svcGraph := graph.New(func(since time.Time) ([]graph.SpanRow, error) {
-		rows, err := repo.GetSpansForGraph(since)
-		if err != nil {
-			return nil, err
-		}
-		out := make([]graph.SpanRow, len(rows))
-		for i, r := range rows {
-			out[i] = graph.SpanRow{
-				SpanID:        r.SpanID,
-				ParentSpanID:  r.ParentSpanID,
-				ServiceName:   r.ServiceName,
-				OperationName: r.OperationName,
-				DurationMs:    r.DurationMs,
-				IsError:       r.IsError,
-				Timestamp:     r.Timestamp,
-			}
-		}
-		return out, nil
-	}, 5*time.Minute, 30*time.Second)
-	ctxGraph, cancelGraph := context.WithCancel(context.Background())
-	var graphDone chan struct{}
-	// The legacy graph is a raw-span scanner. In aggregate mode the topology
-	// comes from the aggregate engine's snapshot and this scan is retired
-	// outright (#174) — the object stays wired so the nil-tolerant handlers
-	// keep their shape, but nothing refreshes it.
-	if cfg.AggregateMode != aggregate.ModeAggregate {
-		graphDone = make(chan struct{})
-		go func() {
-			defer close(graphDone)
-			svcGraph.Start(ctxGraph)
-		}()
-		slog.Info("🕸️  In-memory service graph started (5m window, 30s refresh)")
-	} else {
-		slog.Info("🕸️  Legacy in-memory service graph disabled (AGGREGATE_MODE=aggregate)")
-	}
-
 	// 4g. Initialize GraphRAG (replaces simple graph for advanced queries)
 	graphrag.SetPanicMetrics(metrics)
 	graphRAGCfg := graphrag.DefaultConfig()
@@ -778,7 +740,7 @@ func main() {
 			"epoch", provider.Identity(context.Background()).Epoch,
 		)
 	} else {
-		provider, err := topology.NewLegacyProvider(repo, svcGraph, graphRAG)
+		provider, err := topology.NewLegacyProvider(repo, graphRAG)
 		if err != nil {
 			fatal("❌ Legacy topology provider rejected", err)
 		}
@@ -798,7 +760,6 @@ func main() {
 
 	// 6. Initialize API Server
 	apiServer := api.NewServer(repo, hub, eventHub, metrics)
-	apiServer.SetGraph(svcGraph)
 	apiServer.SetGraphRAG(graphRAG)
 	apiServer.SetTopologyProvider(topologyProvider)
 	apiServer.SetInstanceGraph(instanceGraph)
@@ -1634,17 +1595,10 @@ func main() {
 			defer cancelGraphRAG()
 			return graphRAG.Shutdown(stepCtx)
 		}},
-		{name: "service_graph", run: func(stepCtx context.Context) error {
-			cancelGraph()
-			if graphDone == nil {
-				return nil
-			}
-			select {
-			case <-graphDone:
-				return nil
-			case <-stepCtx.Done():
-				return stepCtx.Err()
-			}
+		{name: "service_graph", run: func(context.Context) error {
+			// Legacy service graph is retired; keep the step name so
+			// backup.CompleteRuntime shutdown proof stays valid.
+			return nil
 		}},
 		{name: "dlq", run: func(stepCtx context.Context) error {
 			if dlq == nil {
