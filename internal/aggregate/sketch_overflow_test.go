@@ -461,3 +461,60 @@ func FuzzSketchAdd(f *testing.F) {
 		}
 	})
 }
+
+// Older binaries stored an infinite sum for extreme buckets. Recovery must
+// read such a row, or the store can never start again.
+func TestRecoverSketchWithInfiniteSum(t *testing.T) {
+	clock := newClock(time.Unix(3_000_000, 0).UTC())
+	window := WindowStart(clock.Now())
+	store := newTestStore(t)
+	key := SeriesKey{TenantID: 1, ServiceID: 2, NameID: 10, Signal: SignalMetric}
+	oldRow := func(idx int32) *AggregateDelta {
+		sk := NewSketch()
+		sk.ObserveBucket(idx, 1)
+		sk.sum = math.Inf(1)
+		return &AggregateDelta{Count: 1, HistogramCount: 1, Sketch: sk}
+	}
+	for i, idx := range []int32{2_000_000_000, -2_000_000_000} {
+		gb := &GroupBatch{Deltas: []DeltaRow{{SeriesID: 1, WindowStart: window, Delta: oldRow(idx)}}}
+		if i == 0 {
+			gb.Series = []SeriesRow{{ID: 1, Key: key}}
+		}
+		if err := store.CommitGroup(gb); err != nil {
+			t.Fatalf("CommitGroup %d: %v", i, err)
+		}
+	}
+	eng := newTestEngine(t, clock, nil)
+	if _, err := Recover(store, eng, nil, clock.Now(), RecoverOptions{}); err != nil {
+		t.Fatalf("Recover: %v", err)
+	}
+	snap := eng.Snapshot()
+	if got, _ := snap.Totals(SignalMetric); got != 2 {
+		t.Fatalf("recovered points = %d, want 2", got)
+	}
+}
+
+// A legal histogram with a very large bound must not store an unreadable sketch
+// or publish an infinite quantile, which JSON cannot hold.
+func TestLargeHistogramValuesStayFinite(t *testing.T) {
+	explicit, err := FoldHistogram(HistogramInput{
+		HistogramCommon: histCommon(100, 1),
+		Bounds:          []float64{1e307, 1.7e308},
+		BucketCounts:    []uint64{0, 100, 0},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	top := NewSketch()
+	top.Observe(math.MaxFloat64)
+	top.Observe(math.MaxFloat64)
+	for name, sk := range map[string]*Sketch{"explicit": explicit.Sketch, "top bucket": top} {
+		dec, err := DecodeSketch(sk.Encode())
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if q := dec.Quantile(0.99); math.IsInf(q, 0) || q <= 0 {
+			t.Errorf("%s: p99 = %g, want a finite value", name, q)
+		}
+	}
+}

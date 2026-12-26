@@ -125,7 +125,8 @@ func (s *Sketch) firstPopulated() (int32, bool) {
 // DecodeSketch parses a serialized sketch. Unknown versions and scales are
 // rejected with ErrSketchVersion and ErrSketchScale; anything structurally
 // invalid is rejected with ErrSketchTruncated or ErrSketchCorrupt. A decoded
-// sketch re-encodes to exactly the input bytes.
+// sketch re-encodes to exactly the input bytes, except that an infinite sum from
+// an older binary is clamped to a finite one.
 //
 // The saturation counter is not part of the format and decodes to zero: it is
 // an operational signal about a live sketch, not part of its value.
@@ -171,9 +172,11 @@ func DecodeSketchInto(dst *Sketch, data []byte) error {
 	if err != nil {
 		return err
 	}
-	sum := math.Float64frombits(bits)
-	if math.IsNaN(sum) || math.IsInf(sum, 0) {
-		return fmt.Errorf("%w: non-finite sum", ErrSketchCorrupt)
+	// Older binaries could store an infinite sum. Such a row must stay readable:
+	// a refusal here stops recovery, and the store cannot start.
+	sum := clampFinite(math.Float64frombits(bits))
+	if math.IsNaN(sum) {
+		return fmt.Errorf("%w: NaN sum", ErrSketchCorrupt)
 	}
 	numBins, err := r.uvarint("num_bins")
 	if err != nil {

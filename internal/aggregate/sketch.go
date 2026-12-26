@@ -149,7 +149,7 @@ func (s *Sketch) Observe(value float64) {
 		return
 	}
 	s.count++
-	s.sum += value
+	s.sum = addFiniteSum(s.sum, value)
 	if value <= 0 {
 		s.zeroCount++
 		return
@@ -167,7 +167,7 @@ func (s *Sketch) ObserveN(value float64, n uint64) {
 		return
 	}
 	s.count += n
-	s.sum += value * float64(n)
+	s.sum = addFiniteSum(s.sum, value*float64(n))
 	if value <= 0 {
 		s.zeroCount += n
 		return
@@ -206,14 +206,16 @@ func (s *Sketch) ObserveBucket(index int32, n uint64) {
 	s.add(index, n)
 }
 
-// addFiniteSum adds b to a and clamps overflow to MaxFloat64 so extreme bucket
-// indexes do not leave a non-finite sum that DecodeSketch refuses.
-func addFiniteSum(a, b float64) float64 {
-	sum := a + b
-	if math.IsInf(sum, 0) {
-		return math.Copysign(math.MaxFloat64, sum)
+// addFiniteSum adds b to a and clamps overflow, so that extreme values do not
+// leave an infinite sum.
+func addFiniteSum(a, b float64) float64 { return clampFinite(a + b) }
+
+// clampFinite replaces an infinity with the largest finite value of that sign.
+func clampFinite(v float64) float64 {
+	if math.IsInf(v, 0) {
+		return math.Copysign(math.MaxFloat64, v)
 	}
-	return sum
+	return v
 }
 
 // Quantile returns the estimated q-quantile of the observed values, for q in
@@ -492,5 +494,6 @@ func sketchIndex(value float64, scale uint8) int32 {
 func sketchValue(index int32, scale uint8) float64 {
 	// Add 1 in float64 so index == math.MaxInt32 does not wrap to MinInt32.
 	upper := math.Exp2(math.Ldexp(float64(index)+1, -int(scale)))
-	return 2 * upper / (sketchBase(scale) + 1)
+	// The top bucket ends above MaxFloat64, and JSON cannot hold an infinity.
+	return clampFinite(2 * upper / (sketchBase(scale) + 1))
 }

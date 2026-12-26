@@ -489,6 +489,10 @@ func bucketMidpoint(lower, upper float64) (mid, relErr float64) {
 		return upper / 2, 1
 	}
 	mid = math.Sqrt(lower * upper)
+	if mid == 0 || math.IsInf(mid, 0) {
+		// The product is outside the float64 range, but the midpoint is not.
+		mid = math.Sqrt(lower) * math.Sqrt(upper)
+	}
 	// Placing an observation at the geometric midpoint of a bucket whose
 	// boundary ratio is gamma is wrong by at most sqrt(gamma)-1 either way.
 	return mid, math.Sqrt(upper/lower) - 1
