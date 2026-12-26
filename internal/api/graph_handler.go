@@ -112,9 +112,11 @@ func (s *Server) handleGetSystemGraph(w http.ResponseWriter, r *http.Request) {
 		}
 		resp = buildGraphFromTopology(snapshot)
 	} else {
-		resp = s.buildGraphFromMemory(ctx)
+		if s.graphRAG != nil {
+			resp = s.buildGraphFromGraphRAG(ctx)
+		}
 		if resp == nil {
-			// Graph not yet hydrated — fall back to DB path.
+			// GraphRAG is unset or empty for this tenant: use the tenant-scoped DB query.
 			resp = s.buildGraphFromDB(ctx)
 			if resp == nil {
 				http.Error(w, "failed to build system graph", http.StatusInternalServerError)
@@ -202,18 +204,8 @@ func buildGraphFromTopology(snapshot topology.Snapshot) *SystemGraphResponse {
 	return resp
 }
 
-// buildGraphFromMemory returns the caller's tenant slice from GraphRAG, or nil
-// when GraphRAG is unset or empty for that tenant so the handler falls back to
-// the tenant-scoped DB query.
-func (s *Server) buildGraphFromMemory(ctx context.Context) *SystemGraphResponse {
-	if s.graphRAG != nil {
-		return s.buildGraphFromGraphRAG(ctx)
-	}
-	return nil
-}
-
 // buildGraphFromGraphRAG converts the caller's tenant slice of the GraphRAG
-// service store into the API response.
+// service store into the API response. It returns nil when the slice is empty.
 func (s *Server) buildGraphFromGraphRAG(ctx context.Context) *SystemGraphResponse {
 	services := s.graphRAG.ServiceMap(ctx, 0)
 	if len(services) == 0 {

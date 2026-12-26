@@ -17,8 +17,6 @@ const (
 	MethodPercentileDisc           = "percentile_disc"
 	MethodOrderedRank              = "ordered_rank"
 	MethodDDSketch                 = "ddsketch"
-	MethodNearestRank              = "nearest_rank"
-	MethodRetainedPrefix           = "retained_prefix"
 	MethodAverageMultiplier        = "average_multiplier"
 	MethodRollingObservationWindow = "rolling_observation_window"
 )

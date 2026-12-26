@@ -12,9 +12,9 @@ import (
 	"time"
 
 	"github.com/RandomCodeSpace/otelcontext/internal/authn"
-	"github.com/RandomCodeSpace/otelcontext/internal/graph"
 	"github.com/RandomCodeSpace/otelcontext/internal/graphrag"
 	"github.com/RandomCodeSpace/otelcontext/internal/httpconst"
+	"github.com/RandomCodeSpace/otelcontext/internal/latency"
 	"github.com/RandomCodeSpace/otelcontext/internal/storage"
 	"github.com/RandomCodeSpace/otelcontext/internal/telemetry"
 	"github.com/RandomCodeSpace/otelcontext/internal/topology"
@@ -422,9 +422,36 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// topologyServiceNode and topologyServiceEdge are the wire shape of the topology
+// notification. Clients read these field names, so do not change them.
+type topologyServiceNode struct {
+	Name        string
+	HealthScore float64
+	Status      string
+
+	RequestRateRPS    float64
+	ErrorRate         float64
+	AvgLatencyMs      float64
+	P99LatencyMs      float64
+	LatencyProvenance *latency.Provenance `json:"latency_provenance,omitempty"`
+	SpanCount         int64
+	LogErrorCount     int64 // always 0; kept because clients can read it
+
+	Alerts []string
+}
+
+type topologyServiceEdge struct {
+	Source       string
+	Target       string
+	CallCount    int64
+	AvgLatencyMs float64
+	ErrorRate    float64
+	Status       string
+}
+
 type mcpTopologyPayload struct {
-	Nodes     map[string]*graph.ServiceNode
-	Edges     []graph.ServiceEdge
+	Nodes     map[string]*topologyServiceNode
+	Edges     []topologyServiceEdge
 	UpdatedAt time.Time
 
 	topology.Metadata
@@ -448,8 +475,8 @@ func (s *Server) topologyNotification(ctx context.Context, last topology.Identit
 		return "", topology.Identity{}, false
 	}
 	payload := mcpTopologyPayload{
-		Nodes:     make(map[string]*graph.ServiceNode, len(snapshot.Nodes)),
-		Edges:     make([]graph.ServiceEdge, 0, len(snapshot.Edges)),
+		Nodes:     make(map[string]*topologyServiceNode, len(snapshot.Nodes)),
+		Edges:     make([]topologyServiceEdge, 0, len(snapshot.Edges)),
 		UpdatedAt: snapshot.Meta.End,
 		Metadata:  snapshot.Meta,
 		Reset:     !haveLast || identity.Epoch != last.Epoch,
@@ -463,7 +490,7 @@ func (s *Server) topologyNotification(ctx context.Context, last topology.Identit
 		if alerts == nil {
 			alerts = []string{}
 		}
-		payload.Nodes[node.Name] = &graph.ServiceNode{
+		payload.Nodes[node.Name] = &topologyServiceNode{
 			Name:              node.Name,
 			HealthScore:       node.HealthScore,
 			Status:            node.Status,
@@ -477,7 +504,7 @@ func (s *Server) topologyNotification(ctx context.Context, last topology.Identit
 		}
 	}
 	for _, edge := range snapshot.Edges {
-		payload.Edges = append(payload.Edges, graph.ServiceEdge{
+		payload.Edges = append(payload.Edges, topologyServiceEdge{
 			Source:       edge.Source,
 			Target:       edge.Target,
 			CallCount:    edge.CallCount,

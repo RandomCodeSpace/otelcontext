@@ -15,7 +15,7 @@ OtelContext is a self-hosted OTLP observability platform. Single Go binary with 
 - All internal DBs must be **embedded** (no external processes)
 - Relational DB (SQLite/MySQL/PostgreSQL/MSSQL) is the **single source of truth**
 - Prioritize self-hosted, open-source solutions
-- The `internal/graph/` package is **legacy** — use `internal/graphrag/` for all new graph work
+- Use `internal/graphrag/` for all graph work
 
 ## Architecture
 
@@ -292,12 +292,11 @@ Observability: `otelcontext_aggregate_gc_runs_total{result}`,
 |-------|---------|---------|
 | GraphRAG (in-memory) | `internal/graphrag/` | Layered graph: 4 typed stores, error chains, root cause analysis, anomaly detection |
 | Time Series (in-memory) | `internal/tsdb/` | Ring buffer, sliding windows, pre-computed percentiles. **Not constructed in `AGGREGATE_MODE=aggregate`** — the aggregate engine owns metric storage and reads there (#194 finding 10). |
-| Graph (in-memory, legacy) | `internal/graph/` | Simple service topology — **being replaced by GraphRAG** |
 | Relational (persistent) | `internal/storage/` | GORM-based, multi-DB, single source of truth. Driven by `RetentionScheduler` (hourly batched purge + daily VACUUM/ANALYZE). `logs.body` is plain TEXT. **Log search**: SQLite FTS5 (`logs_fts`, porter+unicode61, ordered by `bm25()`, AFTER INSERT/DELETE/UPDATE triggers) is the default path — `LOG_FTS_ENABLED` defaults to `true`; only SQLite uses it. Operators who want the ~30% disk savings can set `LOG_FTS_ENABLED=false` and reclaim the FTS table + indexes via `POST /api/admin/drop_fts`. Postgres uses `pg_trgm` GIN on `logs.body` and `logs.service_name`. `AttributesJSON` and `AIInsight` remain `CompressedText`. A keyword search on `GET /api/logs` is clamped to a 24-hour window to bound the LIKE-fallback worst case. The `search_logs` MCP tool defaults to the last 24 hours and is bounded by the raw retention. The `vectordb` package (TF-IDF semantic search) was removed on 2026-05-24 alongside the `find_similar_logs` MCP tool — `data/vectordb.snapshot` is left on disk for operators to delete by hand. |
 
 ## GraphRAG Architecture
 
-The `internal/graphrag/` package is the core intelligence layer. It replaces the simple `internal/graph/` for advanced observability queries.
+The `internal/graphrag/` package is the core intelligence layer. It serves the service topology in legacy and shadow modes, and the advanced observability queries in all modes.
 
 ### Layered Stores (each with own `sync.RWMutex`)
 
@@ -425,7 +424,7 @@ duplicate on replay.
 Proper LIFO ordering to prevent data loss:
 1. gRPC `GracefulStop()` + HTTP `Shutdown()` — stop ingestion
 2. WebSocket Hub + Event Hub + AI Service — stop real-time
-3. TSDB + Graph + GraphRAG — stop processing (TSDB is nil and skipped in aggregate mode)
+3. TSDB + GraphRAG — stop processing (TSDB is nil and skipped in aggregate mode)
 4. DLQ — stop replay
 5. RetentionScheduler `Stop()` — halt purge/maintenance ticks
 6. DB `Close()` — close database last
@@ -442,7 +441,6 @@ internal/
   cache/        # TTL cache with synchronized Stop()
   compress/     # Zstd compression utilities
   config/       # Environment configuration fields, defaults, validation
-  graph/        # LEGACY in-memory service graph — use graphrag/ for new work
   graphrag/     # GraphRAG: layered graph, error chains, anomaly detection, investigations
     schema.go       # 7 node types, 9 edge types, query result types
     store.go        # 4 typed stores (Service, Trace, Signal, Anomaly)
