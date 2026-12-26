@@ -1,6 +1,6 @@
 # Patched Go toolchain, pinned multi-platform index. No runtime OS packages.
-# golang:1.26.10
-FROM golang@sha256:5c3f3f28a273c9b61698b2d34f18375929790ab1f1d3835d032d21e2b31eae0c AS build
+# golang:1.26.12
+FROM golang@sha256:32e4116251cf38ec753a68834050bf4c973d3fd6678ffc02a0d932d1bcd4b0f3 AS build
 ENV CGO_ENABLED=0 GOTOOLCHAIN=local
 WORKDIR /src
 COPY go.mod go.sum ./

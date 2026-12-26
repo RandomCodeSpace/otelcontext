@@ -53,13 +53,20 @@ The current application initializes its version from Go module build information
 so a source-built container reports `local`; the supplied release version lives
 in the OCI label. A linker override cannot change that initializer.
 
-The builder is Go **1.26.10**, pinned by its multi-platform image digest; 1.26.10 fixes [GO-2026-6809](https://pkg.go.dev/vuln/GO-2026-6809) in `crypto/x509`. It stays
+The builder is Go **1.26.12**, pinned by its multi-platform image digest. It fixes
+[GO-2026-6859](https://pkg.go.dev/vuln/GO-2026-6859),
+[GO-2026-7037](https://pkg.go.dev/vuln/GO-2026-7037),
+[GO-2026-7039](https://pkg.go.dev/vuln/GO-2026-7039),
+[GO-2026-7049](https://pkg.go.dev/vuln/GO-2026-7049),
+[GO-2026-7051](https://pkg.go.dev/vuln/GO-2026-7051) and
+[GO-2026-7052](https://pkg.go.dev/vuln/GO-2026-7052) in the standard library. It stays
 below the operator's Go 1.27.1 ceiling. Go 1.25.13 and Go 1.27.1 are not acceptable
 build toolchains for this profile. `go.mod` supplies the same exact version to CI,
-and the release script refuses a different local version. `x/net` is 0.60.0;
-its required dependency closure updates `x/crypto` to 0.57.0, `x/sys` to 0.48.0,
-`x/text` to 0.42.0, and `x/sync` to 0.23.0. These are required security updates,
-not a general dependency refresh. See [GO-2026-6603](https://pkg.go.dev/vuln/GO-2026-6603).
+and the release script refuses a different local version. `x/net` is 0.64.0,
+because GO-2026-7051 and GO-2026-7052 also affect older `x/net` versions; its
+required dependency closure sets `x/crypto` to 0.60.0, `x/sys` to 0.50.0,
+`x/text` to 0.44.0, and `x/sync` to 0.25.0. `klauspost/compress` is 1.20.3, which
+fixes [GO-2026-6865](https://pkg.go.dev/vuln/GO-2026-6865).
 
 The companion uses maintained, Apache-2.0 licensed
 [Prometheus 3.15.0](https://github.com/prometheus/prometheus/releases/tag/v3.15.0),
@@ -70,8 +77,8 @@ official image at index digest
 contains Go 1.27.1 and `x/net` 0.58.0. Its October 18, 2026 Trivy scan reports
 HIGH CVE-2026-78669 in `x/net` and HIGH CVE-2026-78667, CVE-2026-78669,
 CVE-2026-97031 in the standard library. Do not substitute that image for the
-patched build. The companion applies the same security versions as the app,
-also raising its `x/term` to the required 0.46.0. The checked-in
+patched build. The companion applies these same versions,
+also raising its `x/term` to the required 0.48.0. The checked-in
 [`go.mod`/`go.sum` patch](../prometheus/dependencies.patch) locks that existing
 resolution; the image build does not select dependency updates. It includes
 `promtool` and the upstream LICENSE/NOTICE. The frontend console is omitted;
@@ -80,10 +87,13 @@ feature is enabled.
 Review the [upstream advisories](https://github.com/prometheus/prometheus/security/advisories)
 when refreshing these pins. Re-scan the published image digests before rollout.
 
-Local checks on October 18, 2026 found zero HIGH/CRITICAL vulnerabilities in the
-patched runtime images with Trivy 0.71.0. `govulncheck` 1.6.0 package scans found
-no vulnerable imported packages in the app or the exact patched Prometheus and
-promtool sources. Module scans still flag unmaintained OpenPGP,
+Local checks on December 26, 2026 found zero HIGH/CRITICAL vulnerabilities in the
+patched runtime images with Trivy 0.71.0. `govulncheck` found no vulnerable imported
+packages in the app. In the patched Prometheus and promtool sources it reports two
+OpenTelemetry 1.46.0 findings, [GO-2026-6974](https://pkg.go.dev/vuln/GO-2026-6974)
+(medium, in the tracing SDK) and [GO-2026-6975](https://pkg.go.dev/vuln/GO-2026-6975)
+(baggage parsing, imported but not called). This profile does not configure
+Prometheus tracing. Module scans still flag unmaintained OpenPGP,
 [GO-2026-5932](https://pkg.go.dev/vuln/GO-2026-5932), and the companion's AWS SDK v1
 dependency also flags [GO-2022-0635](https://pkg.go.dev/vuln/GO-2022-0635) and
 [GO-2022-0646](https://pkg.go.dev/vuln/GO-2022-0646). None has a fixed version in
