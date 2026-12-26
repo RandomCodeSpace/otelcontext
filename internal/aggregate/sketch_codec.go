@@ -94,15 +94,16 @@ func (s *Sketch) AppendTo(dst []byte) []byte {
 	}
 	dst = binary.AppendVarint(dst, int64(first))
 
-	prev := first
-	for i := first; i <= src.maxIdx; i++ {
-		c := src.bins[i-src.minIdx]
+	used := src.maxIdx - src.minIdx + 1
+	prevPos := first - src.minIdx
+	for pos := prevPos; pos < used; pos++ {
+		c := src.bins[pos]
 		if c == 0 {
 			continue
 		}
-		dst = binary.AppendUvarint(dst, uint64(i-prev)) // #nosec G115 -- indexes ascend, delta is in [0, SketchMaxBins)
+		dst = binary.AppendUvarint(dst, uint64(pos-prevPos)) // #nosec G115 -- positions ascend, delta is in [0, SketchMaxBins)
 		dst = binary.AppendUvarint(dst, uint64(c))
-		prev = i
+		prevPos = pos
 	}
 	return dst
 }
@@ -112,9 +113,10 @@ func (s *Sketch) firstPopulated() (int32, bool) {
 	if !s.hasBins {
 		return 0, false
 	}
-	for i := s.minIdx; i <= s.maxIdx; i++ {
-		if s.bins[i-s.minIdx] != 0 {
-			return i, true
+	used := s.maxIdx - s.minIdx + 1
+	for pos := int32(0); pos < used; pos++ {
+		if s.bins[pos] != 0 {
+			return s.minIdx + pos, true
 		}
 	}
 	return 0, false
@@ -242,6 +244,9 @@ func decodeBins(r *sketchReader, s *Sketch, numBins int, firstIndex int64) error
 			return fmt.Errorf("%w: index_delta %d exceeds %d bins", ErrSketchCorrupt, delta, SketchMaxBins)
 		}
 		index += int64(delta) // #nosec G115 -- delta is bounded above
+		if index > math.MaxInt32 {
+			return fmt.Errorf("%w: bucket index %d exceeds int32", ErrSketchCorrupt, index)
+		}
 		if index-firstIndex >= int64(SketchMaxBins) {
 			return fmt.Errorf("%w: bucket span %d exceeds %d bins", ErrSketchCorrupt, index-firstIndex+1, SketchMaxBins)
 		}
