@@ -586,14 +586,34 @@ collect:
 func (w *Writer) commit(batch []*submission) {
 	// Pre-merge: the same (series, window) touched by several Exports becomes
 	// one delta row. This is the pre-merge ratio #162's gate measures.
-	merged := make(DeltaMap, len(batch[0].deltas))
-	for _, s := range batch {
-		for swk, d := range s.deltas {
-			if cur, ok := merged[swk]; ok {
+	var merged DeltaMap
+	if len(batch) == 1 {
+		merged = batch[0].deltas
+	} else {
+		merged = make(DeltaMap, len(batch[0].deltas))
+		var owned map[SeriesWindowKey]struct{}
+		for _, s := range batch {
+			for swk, d := range s.deltas {
+				if d == nil {
+					continue
+				}
+				cur, ok := merged[swk]
+				if !ok {
+					merged[swk] = d
+					continue
+				}
+				// Clone on first collision so Merge does not mutate a
+				// submitter's delta before Engine.ApplyReducerErr folds it.
+				if _, ok := owned[swk]; !ok {
+					if owned == nil {
+						owned = make(map[SeriesWindowKey]struct{})
+					}
+					cur = cur.Clone()
+					merged[swk] = cur
+					owned[swk] = struct{}{}
+				}
 				cur.Merge(d)
-				continue
 			}
-			merged[swk] = d
 		}
 	}
 
