@@ -1,7 +1,9 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -10,6 +12,12 @@ import (
 	"github.com/RandomCodeSpace/otelcontext/internal/config"
 	"github.com/RandomCodeSpace/otelcontext/internal/httpconst"
 	"github.com/RandomCodeSpace/otelcontext/internal/storage"
+)
+
+const (
+	// Keep each delete chunk bounded so SQLite releases the writer lock between batches.
+	adminPurgeBatchSize  = 10_000
+	adminPurgeBatchSleep = 5 * time.Millisecond
 )
 
 // handleGetStats handles GET /api/stats.
@@ -39,7 +47,7 @@ func (s *Server) handleGetStats(w http.ResponseWriter, r *http.Request) {
 	cj.write(w, r, "MISS")
 }
 
-// handlePurge handles DELETE /api/admin/purge
+// handlePurge handles DELETE /api/admin/purge for the request tenant.
 func (s *Server) handlePurge(w http.ResponseWriter, r *http.Request) {
 	// Default: purge data older than 7 days
 	days := 7
@@ -49,23 +57,33 @@ func (s *Server) handlePurge(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	cutoff := time.Now().AddDate(0, 0, -days)
+	ctx := r.Context()
+	tenant := storage.TenantFromContext(ctx)
+	cutoff := time.Now().UTC().AddDate(0, 0, -days)
 
-	logsDeleted, err := s.repo.PurgeLogs(cutoff)
+	logsDeleted, err := s.repo.PurgeTenantLogsBatched(ctx, cutoff, adminPurgeBatchSize, adminPurgeBatchSleep)
 	if err != nil {
-		slog.Error("Failed to purge logs", "cutoff", cutoff, "error", err)
+		if isRequestCancelled(ctx, err) {
+			slog.Debug("Admin purge cancelled during log purge", "tenant", tenant, "cutoff", cutoff, "logs_purged", logsDeleted, "error", err)
+			return
+		}
+		slog.Error("Failed to purge logs", "tenant", tenant, "cutoff", cutoff, "error", err)
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
 
-	tracesDeleted, err := s.repo.PurgeTraces(cutoff)
+	tracesDeleted, err := s.repo.PurgeTenantTracesBatched(ctx, cutoff, adminPurgeBatchSize, adminPurgeBatchSleep)
 	if err != nil {
-		slog.Error("Failed to purge traces", "cutoff", cutoff, "error", err)
+		if isRequestCancelled(ctx, err) {
+			slog.Debug("Admin purge cancelled during trace purge", "tenant", tenant, "cutoff", cutoff, "logs_purged", logsDeleted, "traces_purged", tracesDeleted, "error", err)
+			return
+		}
+		slog.Error("Failed to purge traces", "tenant", tenant, "cutoff", cutoff, "error", err)
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
 
-	slog.Info("Admin purge completed", "days", days, "logs_purged", logsDeleted, "traces_purged", tracesDeleted)
+	slog.Info("Admin purge completed", "tenant", tenant, "days", days, "logs_purged", logsDeleted, "traces_purged", tracesDeleted)
 
 	w.Header().Set(httpconst.HeaderContentType, httpconst.ContentTypeJSON)
 	_ = json.NewEncoder(w).Encode(map[string]any{
@@ -73,6 +91,10 @@ func (s *Server) handlePurge(w http.ResponseWriter, r *http.Request) {
 		"traces_purged": tracesDeleted,
 		"cutoff":        cutoff,
 	})
+}
+
+func isRequestCancelled(ctx context.Context, err error) bool {
+	return ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
 
 // handleVacuum handles POST /api/admin/vacuum

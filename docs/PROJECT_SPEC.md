@@ -528,7 +528,7 @@ DB_DSN=sqlserver://user:password@host:1433?database=OtelContext
   - Returns: Prometheus text format
 
 #### Admin
-- `DELETE /api/admin/purge` - Purge old data
+- `DELETE /api/admin/purge` - Purge old data for the request tenant
   - Query params: `days` (default: 7)
   - Returns: Count of purged logs and traces
 

@@ -583,89 +583,50 @@ func serviceP99Durations(spans []serviceMapSpanRow) map[string]int64 {
 	return out
 }
 
-// PurgeTraces deletes traces older than the given timestamp in a single statement.
-// Uses Unscoped() for a hard DELETE (Trace has a soft-delete column that would
-// otherwise leave rows present and block storage reclamation).
-func (r *Repository) PurgeTraces(olderThan time.Time) (int64, error) {
-	result := r.db.Unscoped().Where("timestamp < ?", olderThan).Delete(&Trace{})
-	if result.Error != nil {
-		return 0, fmt.Errorf("failed to purge traces: %w", result.Error)
-	}
-	slog.Info("Traces purged", "count", result.RowsAffected, "cutoff", olderThan)
-	return result.RowsAffected, nil
-}
-
-// PurgeTracesBatched deletes traces (and their spans) in bounded chunks.
-// On SQLite it falls through to a single-statement delete.
+// PurgeTracesBatched deletes traces (and their expired orphan spans) in bounded chunks
+// on every driver, releasing the SQLite writer lock between batches.
 //
 // Tenant scope: this is a SYSTEM-WIDE retention operation and intentionally
 // does NOT filter by tenant. Rows are deleted across every tenant. Never
 // expose this on a tenant-scoped API surface.
 func (r *Repository) PurgeTracesBatched(ctx context.Context, olderThan time.Time, batchSize int, sleep time.Duration) (int64, error) {
-	if batchSize <= 0 {
-		batchSize = 10_000
+	return r.purgeTracesAndSpans(
+		ctx,
+		"timestamp < ?", expiredOrphanSpansPredicate,
+		"batched purge traces", "sweep orphan spans",
+		batchSize, sleep,
+		olderThan,
+	)
+}
+
+// PurgeTenantTracesBatched deletes traces older than olderThan and expired
+// orphan spans for the tenant on ctx in bounded chunks on every driver.
+func (r *Repository) PurgeTenantTracesBatched(ctx context.Context, olderThan time.Time, batchSize int, sleep time.Duration) (int64, error) {
+	tenant := TenantFromContext(ctx)
+	return r.purgeTracesAndSpans(
+		ctx,
+		"tenant_id = ? AND timestamp < ?", tenantExpiredOrphanSpansPredicate,
+		"batched purge tenant traces", "sweep tenant orphan spans",
+		batchSize, sleep,
+		tenant, olderThan,
+	)
+}
+
+// purgeTracesAndSpans hard-deletes expired traces in batches, then sweeps
+// expired spans whose parent trace no longer exists.
+func (r *Repository) purgeTracesAndSpans(
+	ctx context.Context,
+	tracePredicate, spanPredicate, traceOp, spanOp string,
+	batchSize int,
+	sleep time.Duration,
+	args ...any,
+) (int64, error) {
+	total, err := r.deleteBatched(ctx, "traces", tracePredicate, traceOp, batchSize, sleep, args...)
+	if err != nil {
+		return total, err
 	}
-
-	// Delete traces older than cutoff, then sweep any spans whose trace_id is no longer
-	// present. Correlating via trace existence alone races with concurrent ingest:
-	// TraceServer.Export inserts spans and traces separately, so a span whose parent
-	// trace row has not yet committed would look orphaned and be wrongly deleted.
-	// Constrain the sweep to old spans (start_time < cutoff) so fresh in-flight spans
-	// are never candidates. Clock-skewed historical spans under a still-present trace
-	// are still protected by the trace-existence subquery.
-	//
-	// Both the trace purge and the orphan-span sweep run in bounded LIMIT batches
-	// with a yield between batches for EVERY driver — including SQLite. The raw-SQL
-	// DELETEs are hard deletes (they bypass GORM soft-delete), so the orphan sweep
-	// still sees a consistent traces table. SQLite previously ran these two DELETEs
-	// UNBATCHED, holding the single writer lock for the whole multi-GB purge and
-	// stalling ingest into a 429 storm; batching releases the lock between chunks.
-
-	var total int64
-	for {
-		if err := ctx.Err(); err != nil {
-			return total, err
-		}
-		result := r.db.WithContext(ctx).Exec(
-			batchedDeleteSQL(r.driver, "traces", "timestamp < ?"),
-			olderThan, batchSize,
-		)
-		if result.Error != nil {
-			return total, fmt.Errorf("batched purge traces: %w", result.Error)
-		}
-		total += result.RowsAffected
-		if result.RowsAffected < int64(batchSize) {
-			break
-		}
-		select {
-		case <-ctx.Done():
-			return total, ctx.Err()
-		case <-time.After(sleep):
-		}
+	if _, err := r.deleteBatched(ctx, "spans", spanPredicate, spanOp, batchSize, sleep, args...); err != nil {
+		return total, err
 	}
-
-	// Sweep expired orphaned spans in batches, probing the tenant-scoped
-	// trace identity index instead of materializing every trace ID per batch.
-	for {
-		if err := ctx.Err(); err != nil {
-			return total, err
-		}
-		result := r.db.WithContext(ctx).Exec(
-			batchedDeleteSQL(r.driver, "spans", expiredOrphanSpansPredicate),
-			olderThan, batchSize,
-		)
-		if result.Error != nil {
-			return total, fmt.Errorf("sweep orphan spans: %w", result.Error)
-		}
-		if result.RowsAffected < int64(batchSize) {
-			break
-		}
-		select {
-		case <-ctx.Done():
-			return total, ctx.Err()
-		case <-time.After(sleep):
-		}
-	}
-
 	return total, nil
 }
